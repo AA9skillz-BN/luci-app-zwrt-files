@@ -1,0 +1,3 @@
+/etc/config/zwrt_files
+/etc/config/ksmbd
+/etc/ksmbd/ksmbdpwd.db

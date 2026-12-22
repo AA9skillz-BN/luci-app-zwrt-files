@@ -1,0 +1,7 @@
+config settings 'main'
+	list root '/mnt'
+	list root '/opt'
+	list root '/tmp'
+	list root '/etc/openclash'
+	list root '/www/luci-static/zwrt/wallpapers'
+	option max_edit_kb '256'

@@ -1,0 +1,113 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# zwrt-files-io —— Raw binary stream upload & download CGI (bypasses LuCI 100KB form limit).
+# Authenticates against LuCI's native ubus session ACL and enforces authorized root sandbox.
+
+set -u
+
+SR="${ZWRT_FILES_SYSROOT:-}"
+CFG_FILE="${SR}/etc/config/zwrt_files"
+
+reply_json() {
+	printf 'Status: %s\r\nContent-Type: application/json; charset=UTF-8\r\nCache-Control: no-store\r\n\r\n%s\n' "$1" "$2"
+	exit 0
+}
+
+urldecode() {
+	printf '%s' "$1" | sed 's/+/ /g; s/%/\\x/g' | xargs -0 printf '%b' 2>/dev/null || printf '%s' "$1"
+}
+
+get_param() {
+	local key="$1" raw=""
+	raw=$(printf '%s' "${QUERY_STRING:-}" | tr '&' '\n' | awk -F= -v k="$key" '$1==k {sub(/^[^=]*=/,""); print; exit}')
+	[ -n "$raw" ] && urldecode "$raw"
+}
+
+get_roots() {
+	if [ -f "$CFG_FILE" ]; then
+		awk '$1=="list" && $2=="root" {v=$3; gsub(/^["'\'']|["'\'']$/, "", v); print v}' "$CFG_FILE"
+	else
+		printf '%s\n' /mnt /opt /tmp /etc/openclash /www/luci-static/zwrt/wallpapers
+	fi
+}
+
+check_session_acl() {
+	local sid="$1" fn="$2"
+	[ -n "$sid" ] || return 1
+	case "$sid" in
+		*[!A-Za-z0-9]*) return 1 ;;
+	esac
+	if [ -n "$SR" ]; then
+		[ "$sid" = "${ZWRT_FILES_MOCK_SID:-validtoken123}" ] && return 0 || return 1
+	fi
+	local res
+	res=$(ubus call session access "{\"ubus_rpc_session\":\"$sid\",\"scope\":\"ubus\",\"object\":\"luci.zwrt_files\",\"function\":\"$fn\"}" 2>/dev/null || true)
+	printf '%s' "$res" | grep -q '"access"[[:space:]]*:[[:space:]]*true'
+}
+
+# Verify canonical path sits strictly inside an authorized root (or equal to it)
+in_authorized_root() {
+	local real_p="$1" r rp
+	while IFS= read -r r; do
+		[ -n "$r" ] || continue
+		rp=$(cd "${SR}${r}" 2>/dev/null && pwd -P || true)
+		[ -n "$rp" ] || continue
+		case "$real_p" in
+			"$rp"|"$rp"/*) return 0 ;;
+		esac
+	done <<EOF
+$(get_roots)
+EOF
+	return 1
+}
+
+SID="${HTTP_X_ZWRT_SESSION:-}"
+[ -n "$SID" ] || SID=$(get_param sid)
+METHOD="${REQUEST_METHOD:-GET}"
+REL_PATH=$(get_param path)
+
+[ -n "$REL_PATH" ] || reply_json "400 Bad Request" '{"ok":false,"error":"missing_path"}'
+case "$REL_PATH" in
+	/*) ;;
+	*) reply_json "400 Bad Request" '{"ok":false,"error":"path_must_be_absolute"}' ;;
+esac
+case "$REL_PATH" in
+	*".."*) reply_json "403 Forbidden" '{"ok":false,"error":"path_traversal_denied"}' ;;
+esac
+
+if [ "$METHOD" = "GET" ]; then
+	check_session_acl "$SID" "read_stream" || reply_json "403 Forbidden" '{"ok":false,"error":"unauthorized"}'
+	TARGET="${SR}${REL_PATH}"
+	[ -f "$TARGET" ] || reply_json "404 Not Found" '{"ok":false,"error":"not_found"}'
+	REAL_DIR=$(cd "$(dirname "$TARGET")" 2>/dev/null && pwd -P || true)
+	BASE=$(basename "$TARGET")
+	REAL_FULL="${REAL_DIR}/${BASE}"
+	in_authorized_root "$REAL_FULL" || reply_json "403 Forbidden" '{"ok":false,"error":"outside_sandbox"}'
+	SAFE_NAME=$(printf '%s' "$BASE" | tr -cd 'A-Za-z0-9._- ')
+	[ -n "$SAFE_NAME" ] || SAFE_NAME="download.bin"
+	SIZE=$(wc -c < "$REAL_FULL" | tr -d ' ')
+	printf 'Status: 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="%s"\r\nContent-Length: %s\r\nCache-Control: no-store\r\n\r\n' "$SAFE_NAME" "$SIZE"
+	cat "$REAL_FULL"
+	exit 0
+elif [ "$METHOD" = "POST" ]; then
+	check_session_acl "$SID" "write_stream" || reply_json "403 Forbidden" '{"ok":false,"error":"unauthorized"}'
+	DIR_PART=$(dirname "$REL_PATH")
+	FILE_NAME=$(basename "$REL_PATH")
+	case "$FILE_NAME" in
+		""|"."|".."|*/*) reply_json "400 Bad Request" '{"ok":false,"error":"invalid_filename"}' ;;
+	esac
+	DEST_DIR="${SR}${DIR_PART}"
+	[ -d "$DEST_DIR" ] || reply_json "404 Not Found" '{"ok":false,"error":"dir_not_found"}'
+	REAL_DIR=$(cd "$DEST_DIR" 2>/dev/null && pwd -P || true)
+	in_authorized_root "$REAL_DIR" || reply_json "403 Forbidden" '{"ok":false,"error":"outside_sandbox"}'
+	TMP_FILE="${REAL_DIR}/.${FILE_NAME}.zwrt-upload.$$"
+	if ! cat > "$TMP_FILE"; then
+		rm -f "$TMP_FILE"
+		reply_json "500 Internal Server Error" '{"ok":false,"error":"write_failed"}'
+	fi
+	mv -f "$TMP_FILE" "${REAL_DIR}/${FILE_NAME}" || { rm -f "$TMP_FILE"; reply_json "500 Internal Server Error" '{"ok":false,"error":"rename_failed"}'; }
+	BYTES=$(wc -c < "${REAL_DIR}/${FILE_NAME}" | tr -d ' ')
+	reply_json "200 OK" "{\"ok\":true,\"path\":\"${REL_PATH}\",\"bytes\":${BYTES}}"
+else
+	reply_json "405 Method Not Allowed" '{"ok":false,"error":"method_not_allowed"}'
+fi

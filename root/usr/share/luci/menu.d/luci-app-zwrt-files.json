@@ -1,0 +1,13 @@
+{
+	"admin/system/zwrt-files": {
+		"title": "文件与共享",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "zwrt-files/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-zwrt-files" ]
+		}
+	}
+}

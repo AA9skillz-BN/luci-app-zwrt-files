@@ -1,0 +1,36 @@
+{
+	"luci-app-zwrt-files": {
+		"description": "Grant access to ZWRT Web File Manager within authorized root paths",
+		"read": {
+			"ubus": {
+				"luci.zwrt_files": [ "roots", "list", "read_text", "read_stream", "disks", "share_list" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt_files": [ "write_text", "write_stream", "mkdir", "rename", "remove" ]
+			}
+		}
+	},
+	"luci-app-zwrt-files-share": {
+		"description": "Grant access to ksmbd SMB3 LAN share management",
+		"read": {
+			"ubus": {
+				"luci.zwrt_files": [ "share_list" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt_files": [ "share_service", "share_save", "share_delete", "share_password" ]
+			}
+		}
+	},
+	"luci-app-zwrt-files-disk": {
+		"description": "Grant access to ZWRT File Manager disk & mount overview",
+		"read": {
+			"ubus": {
+				"luci.zwrt_files": [ "disks" ]
+			}
+		}
+	}
+}
