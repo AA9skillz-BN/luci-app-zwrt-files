@@ -19,7 +19,7 @@ class ZwrtFilesTests(unittest.TestCase):
     def test_package_layout_contracts_and_syntax(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-files", makefile)
-        self.assertIn("PKG_VERSION:=1.0.0", makefile)
+        self.assertIn("PKG_VERSION:=1.1.0", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile)
 
@@ -27,6 +27,8 @@ class ZwrtFilesTests(unittest.TestCase):
         clean_css = re.sub(r"/\*[\s\S]*?\*/", "", css)
         self.assertEqual(clean_css.count("{"), clean_css.count("}"))
         self.assertIn(':root[data-theme="dark"] .zf2-card', css)
+        for tok in (".zf2-tm-card", ".zf2-tm-tile", ".zf2-up-spark", "prefers-reduced-motion", 'html[data-aurora-motion="off"]'):
+            self.assertIn(tok, css)
 
         sh = subprocess.run(["sh", "-n", str(ROOT / "root/www/cgi-bin/zwrt-files-io")], capture_output=True, text=True)
         self.assertEqual(sh.returncode, 0, sh.stderr)
@@ -35,10 +37,19 @@ class ZwrtFilesTests(unittest.TestCase):
         self.assertIn("luci-app-zwrt-files", acl)
         self.assertIn("luci-app-zwrt-files-share", acl)
         self.assertIn("luci-app-zwrt-files-disk", acl)
+        self.assertIn("du", acl["luci-app-zwrt-files"]["read"]["ubus"]["luci.zwrt_files"])
+        self.assertIn("du", acl["luci-app-zwrt-files-disk"]["read"]["ubus"]["luci.zwrt_files"])
 
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-files.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
+        self.assertIn("version: '1.1.0'", uc)
+        self.assertIn("lstat", uc)
+        self.assertIn("du:", uc)
+
+        ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-files/overview.js").read_text(encoding="utf-8")
+        for tok in ("?v=1.1.0", "computeTreemapLayout", "buildUploadSparkline", "method: 'du'"):
+            self.assertIn(tok, ov_js)
 
         if NODE:
             js = subprocess.run(
@@ -174,7 +185,12 @@ export function cursor() {
             (sr / "tmp").mkdir(parents=True)
             (sr / "etc/init.d").mkdir(parents=True)
             (sr / "etc/init.d/ksmbd").write_text("#!/bin/sh\n", encoding="utf-8")
-            (sr / "etc/passwd").write_text("root:x:0:0\n", encoding="utf-8")
+            (sr / "etc/passwd").write_text("root:x:0:0\n" * 200, encoding="utf-8")
+            (sr / "mnt/big.bin").write_bytes(b"A" * 4096)
+            (sr / "mnt/sub").mkdir(parents=True)
+            (sr / "mnt/sub/inner.bin").write_bytes(b"B" * 8192)
+            os.symlink(str(sr / "etc/passwd"), str(sr / "mnt/leak_link"))
+            os.symlink(str(sr / "mnt"), str(sr / "mnt/loop_link"))
             harness = root / "run.uc"
             harness.write_text(
                 f"""'use strict';
@@ -186,11 +202,13 @@ let mk = m.mkdir.call({{ args: {{ path: '/mnt', name: 'docs' }} }});
 let wr = m.write_text.call({{ args: {{ path: '/mnt/docs/note.txt', content: 'hello zwrt' }} }});
 let rd = m.read_text.call({{ args: {{ path: '/mnt/docs/note.txt' }} }});
 let ls = m.list.call({{ args: {{ path: '/mnt/docs' }} }});
+let duEsc = m.du.call({{ args: {{ path: '/etc' }} }});
+let duMnt = m.du.call({{ args: {{ path: '/mnt' }} }});
 let shAdd = m.share_save.call({{ args: {{ section: '', name: 'Media', path: '/mnt/docs', read_only: false, guest_ok: true, users: '' }} }});
 let shEsc = m.share_save.call({{ args: {{ section: '', name: 'Bad', path: '/etc', read_only: false, guest_ok: true, users: '' }} }});
 let shLs = m.share_list.call();
 let shPw = m.share_password.call({{ args: {{ user: 'root', password: 'Password123' }} }});
-print(sprintf('%J\\n', {{ rts, esc, mk, wr, rd, ls, shAdd, shEsc, shLs, shPw }}));
+print(sprintf('%J\\n', {{ rts, esc, mk, wr, rd, ls, duEsc, duMnt, shAdd, shEsc, shLs, shPw }}));
 """,
                 encoding="utf-8",
             )
@@ -202,15 +220,101 @@ print(sprintf('%J\\n', {{ rts, esc, mk, wr, rd, ls, shAdd, shEsc, shLs, shPw }})
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             out = json.loads(res.stdout)
             self.assertTrue(out["rts"]["ok"])
+            self.assertEqual(out["rts"]["version"], "1.1.0")
             self.assertFalse(out["esc"]["ok"])
             self.assertTrue(out["mk"]["ok"])
             self.assertTrue(out["wr"]["ok"])
             self.assertEqual(out["rd"]["content"], "hello zwrt")
             self.assertEqual(out["ls"]["entries"][0]["name"], "note.txt")
+            self.assertFalse(out["duEsc"]["ok"])
+            self.assertEqual(out["duEsc"]["error"], "outside_sandbox")
+            self.assertTrue(out["duMnt"]["ok"])
+            self.assertFalse(out["duMnt"]["truncated"])
+            du_items = {it["name"]: it for it in out["duMnt"]["items"]}
+            self.assertEqual(du_items["sub"]["bytes"], 8192)
+            self.assertTrue(du_items["sub"]["drillable"])
+            self.assertEqual(du_items["big.bin"]["bytes"], 4096)
+            self.assertEqual(du_items["docs"]["bytes"], 10)
+            # Symlinks must not be followed (neither leak /etc/passwd bytes nor infinite loop)
+            self.assertEqual(du_items.get("leak_link", {}).get("bytes", 0), 0)
+            self.assertEqual(du_items.get("loop_link", {}).get("bytes", 0), 0)
+            self.assertEqual(out["duMnt"]["items"][0]["name"], "sub")
             self.assertTrue(out["shAdd"]["ok"])
             self.assertFalse(out["shEsc"]["ok"])
             self.assertEqual(out["shLs"]["shares"][0]["name"], "Media")
             self.assertTrue(out["shPw"]["ok"])
+
+    @unittest.skipUnless(NODE, "node runtime required")
+    def test_treemap_and_upload_sparkline_in_node(self):
+        script = f"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync('{ROOT / "htdocs/luci-static/resources/view/zwrt-files/overview.js"}', 'utf8');
+const view = {{ extend: (o) => o }};
+const rpc = {{ declare: () => () => Promise.resolve({{}}) }};
+const ui = {{}};
+const mod = new Function('view', 'rpc', 'ui', src)(view, rpc, ui);
+
+assert.strictEqual(typeof mod.escHtml, 'function');
+assert.strictEqual(typeof mod.classifyFileCategory, 'function');
+assert.strictEqual(typeof mod.computeTreemapLayout, 'function');
+assert.strictEqual(typeof mod.renderTreemapSvg, 'function');
+assert.strictEqual(typeof mod.buildUploadSparkline, 'function');
+
+// 1. Category classification
+assert.strictEqual(mod.classifyFileCategory({{ type: 'directory', name: 'sda1' }}), 'dir');
+assert.strictEqual(mod.classifyFileCategory({{ type: 'file', name: 'fw.tar.gz' }}), 'archive');
+assert.strictEqual(mod.classifyFileCategory({{ type: 'file', name: 'clip.mp4' }}), 'media');
+assert.strictEqual(mod.classifyFileCategory({{ type: 'file', name: 'openclash.yaml' }}), 'text');
+assert.strictEqual(mod.classifyFileCategory({{ type: 'file', name: 'blob.dat' }}), 'other');
+
+// 2. Squarified Treemap: full area coverage, no negative/NaN, XSS escaping
+const items = [
+	{{ name: 'movies', path: '/mnt/movies', type: 'directory', bytes: 6000000, drillable: true, is_mount: true }},
+	{{ name: '<img src=x onerror=alert(1)>.tar.gz', path: '/mnt/a.tar.gz', type: 'file', bytes: 3000000, drillable: false }},
+	{{ name: 'config.yaml', path: '/mnt/config.yaml', type: 'file', bytes: 1000000, drillable: false }},
+	{{ name: 'empty.txt', path: '/mnt/empty.txt', type: 'file', bytes: 0, drillable: false }}
+];
+const rects = mod.computeTreemapLayout(items, 720, 260);
+assert.strictEqual(rects.length, 3, '0-byte items filtered out');
+let areaSum = 0;
+for (const r of rects) {{
+	assert.ok(isFinite(r.x) && isFinite(r.y) && isFinite(r.w) && isFinite(r.h));
+	assert.ok(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0);
+	assert.ok(r.x + r.w <= 720.5 && r.y + r.h <= 260.5);
+	areaSum += r.w * r.h;
+}}
+assert.ok(Math.abs(areaSum - 720 * 260) < 100, 'Treemap area sum should fill viewport: ' + areaSum);
+
+const tmSvg = mod.renderTreemapSvg(rects, 720, 260);
+assert.ok(tmSvg.includes('<svg') && tmSvg.includes('zf2-tm-tile'));
+assert.ok(!tmSvg.includes('<img src=x'), 'XSS must be escaped in Treemap SVG');
+assert.ok(tmSvg.includes('&lt;img'));
+assert.ok(!tmSvg.includes('NaN'));
+
+// Empty Treemap
+assert.strictEqual(mod.computeTreemapLayout([], 720, 260).length, 0);
+assert.strictEqual(mod.computeTreemapLayout([{{ name: 'z', bytes: 0 }}], 720, 260).length, 0);
+
+// 3. Upload rate mini sparkline: 0, 1, multi-sample bounds
+const u0 = mod.buildUploadSparkline([], 120, 24);
+assert.strictEqual(u0.hasPoint, false);
+const u1 = mod.buildUploadSparkline([{{ ts: 1000, bps: 1048576 }}], 120, 24);
+assert.strictEqual(u1.hasPoint, true);
+assert.ok(u1.lineD.startsWith('M0,') && u1.areaD.endsWith('Z'));
+const u3 = mod.buildUploadSparkline([{{ ts: 1, bps: 0 }}, {{ ts: 2, bps: 5000000 }}, {{ ts: 3, bps: 10000000 }}], 120, 24);
+assert.strictEqual(u3.hasPoint, true);
+assert.strictEqual(u3.peakBps, 10000000);
+for (const m of u3.lineD.matchAll(/[ML]([0-9.]+),([0-9.]+)/g)) {{
+	const y = Number(m[2]);
+	assert.ok(y >= 1.9 && y <= 22.1, 'Sparkline Y clipped: ' + y);
+}}
+
+console.log('FILES_VIZ_OK');
+"""
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("FILES_VIZ_OK", res.stdout)
 
 
 if __name__ == "__main__":

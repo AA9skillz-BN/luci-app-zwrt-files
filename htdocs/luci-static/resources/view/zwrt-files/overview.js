@@ -11,6 +11,7 @@
 
 var callRoots = rpc.declare({ object: 'luci.zwrt_files', method: 'roots', expect: {} });
 var callList = rpc.declare({ object: 'luci.zwrt_files', method: 'list', params: [ 'path' ], expect: {} });
+var callDu = rpc.declare({ object: 'luci.zwrt_files', method: 'du', params: [ 'path' ], expect: {} });
 var callReadText = rpc.declare({ object: 'luci.zwrt_files', method: 'read_text', params: [ 'path' ], expect: {} });
 var callWriteText = rpc.declare({ object: 'luci.zwrt_files', method: 'write_text', params: [ 'path', 'content' ], expect: {} });
 var callMkdir = rpc.declare({ object: 'luci.zwrt_files', method: 'mkdir', params: [ 'path', 'name' ], expect: {} });
@@ -53,7 +54,218 @@ function copyText(txt, okMsg) {
 	}
 }
 
+function escHtml(s) {
+	return String(s == null ? '' : s)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+function classifyFileCategory(item) {
+	if (!item) return 'other';
+	if (item.type === 'directory') return 'dir';
+	if (item.type === 'other') return 'other';
+	var name = String(item.name || '').toLowerCase();
+	if (/\.(tar|gz|tgz|zip|7z|rar|xz|bz2|img|bin|ipk|iso)$/.test(name)) return 'archive';
+	if (/\.(mp4|mkv|avi|mov|webm|mp3|flac|wav|m4a|jpg|jpeg|png|webp|gif|svg)$/.test(name)) return 'media';
+	if (/\.(conf|cfg|yaml|yml|json|txt|md|log|sh|uc|js|css|html|xml|ini|csv)$/.test(name)) return 'text';
+	return 'other';
+}
+
+function computeTreemapLayout(items, width, height) {
+	var W = Math.max(1, Number(width || 720));
+	var H = Math.max(1, Number(height || 260));
+	var src = Array.isArray(items) ? items : [];
+	var clean = [];
+	var total = 0;
+
+	for (var i = 0; i < src.length; i++) {
+		var it = src[i];
+		var b = Number(it && it.bytes || 0);
+		if (isFinite(b) && b > 0) {
+			clean.push({ item: it, bytes: b, category: classifyFileCategory(it) });
+			total += b;
+		}
+	}
+	if (!clean.length || total <= 0) return [];
+
+	clean.sort(function(a, b) { return b.bytes - a.bytes; });
+	var totalArea = W * H;
+	for (var k = 0; k < clean.length; k++) {
+		clean[k].area = (clean[k].bytes / total) * totalArea;
+		clean[k].pct = Math.round((clean[k].bytes / total) * 1000) / 10;
+	}
+
+	function worstRatio(row, side) {
+		if (!row.length || side <= 0) return Infinity;
+		var sum = 0, maxA = 0, minA = Infinity;
+		for (var r = 0; r < row.length; r++) {
+			var a = row[r].area;
+			sum += a;
+			if (a > maxA) maxA = a;
+			if (a < minA) minA = a;
+		}
+		if (sum <= 0 || minA <= 0) return Infinity;
+		var s2 = side * side;
+		return Math.max((s2 * maxA) / (sum * sum), (sum * sum) / (s2 * minA));
+	}
+
+	var out = [];
+	var box = { x: 0, y: 0, w: W, h: H };
+	var idx = 0;
+
+	while (idx < clean.length && box.w > 0.01 && box.h > 0.01) {
+		var side = Math.min(box.w, box.h);
+		var row = [ clean[idx] ];
+		idx++;
+		while (idx < clean.length) {
+			var cand = row.concat([ clean[idx] ]);
+			if (worstRatio(cand, side) <= worstRatio(row, side)) {
+				row = cand;
+				idx++;
+			} else {
+				break;
+			}
+		}
+
+		var rowArea = 0;
+		for (var m = 0; m < row.length; m++) rowArea += row[m].area;
+
+		if (box.w >= box.h) {
+			var stripW = Math.min(box.w, rowArea / box.h);
+			var cy = box.y;
+			for (var p = 0; p < row.length; p++) {
+				var rh = (p === row.length - 1) ? Math.max(0.1, (box.y + box.h) - cy) : (stripW > 0 ? row[p].area / stripW : 0);
+				out.push({
+					item: row[p].item,
+					category: row[p].category,
+					pct: row[p].pct,
+					x: Math.round(box.x * 10) / 10,
+					y: Math.round(cy * 10) / 10,
+					w: Math.max(0.1, Math.round(stripW * 10) / 10),
+					h: Math.max(0.1, Math.round(rh * 10) / 10)
+				});
+				cy += rh;
+			}
+			box.x += stripW;
+			box.w = Math.max(0, box.w - stripW);
+		} else {
+			var stripH = Math.min(box.h, rowArea / box.w);
+			var cx = box.x;
+			for (var q = 0; q < row.length; q++) {
+				var rw = (q === row.length - 1) ? Math.max(0.1, (box.x + box.w) - cx) : (stripH > 0 ? row[q].area / stripH : 0);
+				out.push({
+					item: row[q].item,
+					category: row[q].category,
+					pct: row[q].pct,
+					x: Math.round(cx * 10) / 10,
+					y: Math.round(box.y * 10) / 10,
+					w: Math.max(0.1, Math.round(rw * 10) / 10),
+					h: Math.max(0.1, Math.round(stripH * 10) / 10)
+				});
+				cx += rw;
+			}
+			box.y += stripH;
+			box.h = Math.max(0, box.h - stripH);
+		}
+	}
+
+	return out;
+}
+
+function renderTreemapSvg(rects, width, height) {
+	var W = Number(width || 720);
+	var H = Number(height || 260);
+	var tilesSvg = '';
+
+	for (var i = 0; i < (rects || []).length; i++) {
+		var r = rects[i];
+		var it = r.item || {};
+		var isDir = it.type === 'directory' && it.drillable !== false;
+		var tx = (r.x + 1.5).toFixed(1);
+		var ty = (r.y + 1.5).toFixed(1);
+		var tw = Math.max(1, r.w - 3).toFixed(1);
+		var th = Math.max(1, r.h - 3).toFixed(1);
+		var name = String(it.name || '');
+		var badge = it.is_mount ? ' [挂载盘]' : (isDir ? '/' : '');
+		var aria = name + badge + ' · ' + fmtSize(it.bytes) + ' (' + r.pct + '%)' + (isDir ? ' · 点击下钻' : '');
+
+		var labelSvg = '';
+		if (r.w >= 62 && r.h >= 28) {
+			var maxChars = Math.max(4, Math.floor((r.w - 14) / 7.2));
+			var disp = (name + badge);
+			if (disp.length > maxChars) disp = disp.slice(0, maxChars - 1) + '…';
+			labelSvg += '<text class="zf2-tm-name" x="' + (r.x + 8).toFixed(1) + '" y="' + (r.y + 18).toFixed(1) + '">' + escHtml(disp) + '</text>';
+			if (r.h >= 44) {
+				labelSvg += '<text class="zf2-tm-size" x="' + (r.x + 8).toFixed(1) + '" y="' + (r.y + 33).toFixed(1) + '">' + escHtml(fmtSize(it.bytes) + ' · ' + r.pct + '%') + '</text>';
+			}
+		}
+
+		tilesSvg += '<g class="zf2-tm-tile is-cat-' + escHtml(r.category) + (isDir ? ' is-drillable' : '') + '" tabindex="0" role="button" data-tidx="' + i + '" aria-label="' + escHtml(aria) + '">' +
+			'<rect class="zf2-tm-rect" x="' + tx + '" y="' + ty + '" width="' + tw + '" height="' + th + '" rx="6"/>' +
+			labelSvg +
+			'</g>';
+	}
+
+	return '<svg class="zf2-tm-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="目录空间占用树图">' +
+		tilesSvg +
+		'</svg>';
+}
+
+function buildUploadSparkline(samples, width, height) {
+	var w = Number(width || 120);
+	var h = Number(height || 24);
+	var pad = 2;
+	var usableH = Math.max(2, h - pad * 2);
+	var vals = [];
+	var peak = 0;
+
+	if (Array.isArray(samples)) {
+		for (var i = 0; i < samples.length; i++) {
+			var v = Number(samples[i] && samples[i].bps);
+			if (isFinite(v) && v >= 0) {
+				vals.push(v);
+				if (v > peak) peak = v;
+			}
+		}
+	}
+	if (!vals.length)
+		return { hasPoint: false, lineD: '', areaD: '', peakBps: 0 };
+
+	var denom = peak > 0 ? peak : 1;
+	var toY = function(v) {
+		return Math.round((pad + (1 - v / denom) * usableH) * 10) / 10;
+	};
+
+	if (vals.length === 1) {
+		var y = toY(vals[0]);
+		var lineD = 'M0,' + y + ' L' + w + ',' + y;
+		var areaD = lineD + ' L' + w + ',' + h + ' L0,' + h + ' Z';
+		return { hasPoint: true, lineD: lineD, areaD: areaD, peakBps: peak };
+	}
+
+	var segs = [];
+	var lastX = w;
+	for (var j = 0; j < vals.length; j++) {
+		var x = Math.round(((j / (vals.length - 1)) * w) * 10) / 10;
+		var py = toY(vals[j]);
+		segs.push((j === 0 ? 'M' : 'L') + x + ',' + py);
+		lastX = x;
+	}
+	var linePath = segs.join(' ');
+	var areaPath = linePath + ' L' + lastX + ',' + h + ' L0,' + h + ' Z';
+	return { hasPoint: true, lineD: linePath, areaD: areaPath, peakBps: peak };
+}
+
 return view.extend({
+	escHtml: escHtml,
+	classifyFileCategory: classifyFileCategory,
+	computeTreemapLayout: computeTreemapLayout,
+	renderTreemapSvg: renderTreemapSvg,
+	buildUploadSparkline: buildUploadSparkline,
+
 	load: function() {
 		return Promise.all([
 			callRoots().catch(function() { return { ok: false, roots: [] }; }),
@@ -67,7 +279,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-files-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-files/overview.css') + '?v=1.0.0';
+			link.href = L.resource('view/zwrt-files/overview.css') + '?v=1.1.0';
 			document.head.appendChild(link);
 		}
 
@@ -80,6 +292,8 @@ return view.extend({
 		var curPath = (availRoots[0] && availRoots[0].path) || '/tmp';
 		var curEntries = [];
 		var curRoot = curPath;
+		var tmPath = curPath;
+		var tmCache = null;
 
 		var root = E('div', { 'class': 'zf2-page' });
 		var bodyHost = E('div', { 'class': 'zf2-body' });
@@ -118,15 +332,47 @@ return view.extend({
 		function uploadRawFile(file, progEl) {
 			var targetPath = (curPath === '/' ? '' : curPath) + '/' + file.name;
 			var xhr = new XMLHttpRequest();
+			var startMs = Date.now();
+			var lastMs = startMs;
+			var lastLoaded = 0;
+			var rateSamples = [];
+			var curBps = 0;
+
 			xhr.open('POST', streamUrl(targetPath, false), true);
 			if (L && L.env && L.env.sessionid)
 				xhr.setRequestHeader('X-ZWRT-Session', L.env.sessionid);
 			xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 			xhr.upload.onprogress = function(ev) {
 				if (ev.lengthComputable && progEl) {
-					var pct = Math.round((ev.loaded / ev.total) * 100);
+					var nowMs = Date.now();
+					var dtMs = nowMs - lastMs;
+					if (dtMs >= 150 || rateSamples.length === 0) {
+						var dBytes = Math.max(0, ev.loaded - lastLoaded);
+						curBps = dtMs > 0 ? (dBytes / (dtMs / 1000)) : 0;
+						rateSamples.push({ ts: nowMs, bps: curBps });
+						if (rateSamples.length > 24) rateSamples.shift();
+						lastMs = nowMs;
+						lastLoaded = ev.loaded;
+					}
+					var pct = Math.min(100, Math.round((ev.loaded / Math.max(1, ev.total)) * 100));
+					var remBytes = Math.max(0, ev.total - ev.loaded);
+					var etaTxt = curBps > 100 ? (' · 剩余约 ' + Math.max(1, Math.round(remBytes / curBps)) + 's') : '';
+					var sp = buildUploadSparkline(rateSamples, 120, 24);
 					progEl.hidden = false;
-					progEl.textContent = '正在流式上传 ' + file.name + ' … ' + pct + '% (' + fmtSize(ev.loaded) + ' / ' + fmtSize(ev.total) + ')';
+					progEl.innerHTML = '' +
+						'<div class="zf2-up-head">' +
+						'<span class="zf2-up-name">正在流式上传 <strong>' + escHtml(file.name) + '</strong></span>' +
+						'<span class="zf2-up-stat">' + pct + '% · ' + escHtml(fmtSize(curBps) + '/s' + etaTxt) + '</span>' +
+						'</div>' +
+						'<div class="zf2-up-body">' +
+						'<div class="zf2-up-bar-col">' +
+						'<div class="zf2-dbar"><i style="width:' + pct + '%"></i></div>' +
+						'<div class="zf2-up-sub">' + escHtml(fmtSize(ev.loaded) + ' / ' + fmtSize(ev.total)) + '</div>' +
+						'</div>' +
+						'<svg class="zf2-up-spark" viewBox="0 0 120 24" width="120" height="24" aria-hidden="true">' +
+						(sp.hasPoint ? ('<path class="zf2-up-spark-area" d="' + sp.areaD + '"/><path class="zf2-up-spark-line" d="' + sp.lineD + '"/>') : '') +
+						'</svg>' +
+						'</div>';
 				}
 			};
 			xhr.onload = function() {
@@ -134,7 +380,9 @@ return view.extend({
 				var resp = {};
 				try { resp = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
 				if (xhr.status === 200 && resp.ok) {
-					if (window.zwToast) window.zwToast('上传成功：' + file.name + ' (' + fmtSize(resp.bytes) + ')', 'ok');
+					var elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
+					var avgBps = (resp.bytes || file.size || 0) / elapsedSec;
+					if (window.zwToast) window.zwToast('上传成功：' + file.name + ' (' + fmtSize(resp.bytes) + ' · 均值 ' + fmtSize(avgBps) + '/s)', 'ok');
 					loadDir(curPath);
 				} else {
 					if (window.zwToast) window.zwToast('上传失败：' + (resp.error || ('HTTP ' + xhr.status)), 'error');
@@ -484,20 +732,169 @@ return view.extend({
 			bodyHost.appendChild(shareList);
 		}
 
+		function isAuthorizedPath(p) {
+			return (rootsInfo.roots || []).some(function(r) {
+				return r.exists && (p === r.path || p.indexOf(r.path + '/') === 0);
+			});
+		}
+
 		function paintDisksTab() {
 			bodyHost.innerHTML = '';
+
+			var tmCard = E('section', { 'class': 'zf2-card zf2-tm-card' });
+			var tmBody = E('div', { 'class': 'zf2-tm-body' }, '正在扫描目录空间占用…');
+			tmCard.appendChild(tmBody);
+
+			function renderTreemapPanel(duRes) {
+				tmCard.innerHTML = '';
+				var rootPills = E('div', { 'class': 'zf2-roots' }, (rootsInfo.roots || []).map(function(r) {
+					var active = tmPath === r.path || tmPath.indexOf(r.path + '/') === 0;
+					return E('button', {
+						'type': 'button',
+						'class': 'zf2-root-pill' + (active ? ' is-active' : '') + (!r.exists ? ' is-missing' : ''),
+						'disabled': !r.exists ? 'disabled' : null,
+						'click': function() { loadTreemap(r.path); }
+					}, r.path);
+				}));
+
+				var activeRoot = (duRes && duRes.root) || tmPath;
+				var parentDir = null;
+				if (tmPath !== activeRoot && tmPath.indexOf('/') >= 0) {
+					var pIdx = tmPath.lastIndexOf('/');
+					var cand = pIdx > 0 ? tmPath.slice(0, pIdx) : '/';
+					if (cand === activeRoot || cand.indexOf(activeRoot + '/') === 0)
+						parentDir = cand;
+				}
+
+				var headActs = [];
+				if (parentDir) {
+					headActs.push(E('button', {
+						'type': 'button',
+						'class': 'btn',
+						'click': function() { loadTreemap(parentDir); }
+					}, '← 返回上级'));
+				}
+				headActs.push(E('button', {
+					'type': 'button',
+					'class': 'btn',
+					'click': function() {
+						curPath = tmPath;
+						activeTab = 'files';
+						tabBtns.forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-t') === activeTab); });
+						loadDir(tmPath);
+					}
+				}, '在文件浏览中打开'));
+
+				var headEl = E('div', { 'class': 'zf2-tm-head' }, [
+					E('div', { 'class': 'zf2-tm-title-grp' }, [
+						E('h4', {}, '目录空间占用 Treemap'),
+						E('code', {}, tmPath),
+						duRes && duRes.ok ? E('span', { 'class': 'zf2-pill is-ok' }, '总计 ' + fmtSize(duRes.total_bytes)) : '',
+						duRes && duRes.truncated ? E('span', { 'class': 'zf2-pill' }, '按前 4,000 项估算') : ''
+					]),
+					E('div', { 'class': 'zf2-acts' }, headActs)
+				]);
+
+				tmCard.appendChild(headEl);
+				tmCard.appendChild(rootPills);
+
+				if (!duRes || !duRes.ok) {
+					tmCard.appendChild(E('div', { 'class': 'zf2-empty' }, '无法分析该目录空间：' + ((duRes && duRes.error) || '目录不存在或无权访问')));
+					return;
+				}
+
+				var rects = computeTreemapLayout(duRes.items || [], 720, 260);
+				if (!rects.length) {
+					tmCard.appendChild(E('div', { 'class': 'zf2-empty' }, '当前目录暂无占用空间的文件'));
+					return;
+				}
+
+				var stageWrap = E('div', { 'class': 'zf2-tm-stage' });
+				stageWrap.innerHTML = renderTreemapSvg(rects, 720, 260);
+
+				var defaultHud = '悬停或聚焦砖块查看空间详情 · 点击目录块下钻分析';
+				var hudEl = E('div', { 'class': 'zf2-tm-hud', 'aria-live': 'polite' }, defaultHud);
+
+				var tileEls = stageWrap.querySelectorAll('.zf2-tm-tile');
+				for (var ti = 0; ti < tileEls.length; ti++) {
+					tileEls[ti].addEventListener('mouseenter', function() {
+						var r = rects[Number(this.getAttribute('data-tidx'))];
+						if (!r) return;
+						var it = r.item;
+						hudEl.textContent = (it.name || '') + (it.is_mount ? ' [独立挂载盘]' : '') + ' · ' +
+							(it.type === 'directory' ? ('目录 (' + (it.children_count || 0) + ' 项)') : '文件') + ' · ' +
+							fmtSize(it.bytes) + ' (' + r.pct + '%)' + (it.drillable ? ' · 点击下钻' : '');
+					});
+					tileEls[ti].addEventListener('focus', function() {
+						var r = rects[Number(this.getAttribute('data-tidx'))];
+						if (!r) return;
+						var it = r.item;
+						hudEl.textContent = (it.name || '') + ' · ' + fmtSize(it.bytes) + ' (' + r.pct + '%)';
+					});
+					tileEls[ti].addEventListener('mouseleave', function() { hudEl.textContent = defaultHud; });
+					tileEls[ti].addEventListener('blur', function() { hudEl.textContent = defaultHud; });
+					tileEls[ti].addEventListener('click', function() {
+						var r = rects[Number(this.getAttribute('data-tidx'))];
+						if (r && r.item && r.item.drillable && r.item.path)
+							loadTreemap(r.item.path);
+					});
+					tileEls[ti].addEventListener('keydown', function(ev) {
+						if (ev.key === 'Enter' || ev.key === ' ') {
+							var r = rects[Number(this.getAttribute('data-tidx'))];
+							if (r && r.item && r.item.drillable && r.item.path) {
+								ev.preventDefault();
+								loadTreemap(r.item.path);
+							}
+						}
+					});
+				}
+
+				var legendEl = E('div', { 'class': 'zf2-tm-legend' }, [
+					E('span', { 'class': 'zf2-tm-leg' }, [ E('i', { 'class': 'zf2-tm-sw is-cat-dir' }), '目录' ]),
+					E('span', { 'class': 'zf2-tm-leg' }, [ E('i', { 'class': 'zf2-tm-sw is-cat-archive' }), '镜像/压缩包' ]),
+					E('span', { 'class': 'zf2-tm-leg' }, [ E('i', { 'class': 'zf2-tm-sw is-cat-media' }), '影音/图片' ]),
+					E('span', { 'class': 'zf2-tm-leg' }, [ E('i', { 'class': 'zf2-tm-sw is-cat-text' }), '配置/文本' ]),
+					E('span', { 'class': 'zf2-tm-leg' }, [ E('i', { 'class': 'zf2-tm-sw is-cat-other' }), '其他' ])
+				]);
+
+				tmCard.appendChild(stageWrap);
+				tmCard.appendChild(hudEl);
+				tmCard.appendChild(legendEl);
+			}
+
+			function loadTreemap(targetPath) {
+				tmPath = targetPath;
+				callDu(targetPath).then(function(res) {
+					tmCache = res;
+					renderTreemapPanel(res);
+				}).catch(function() {
+					renderTreemapPanel({ ok: false, error: 'rpc_failed' });
+				});
+			}
+
 			var grid = E('div', { 'class': 'zf2-disk-grid' });
 			(disksInfo.disks || []).forEach(function(d) {
-				grid.appendChild(E('div', { 'class': 'zf2-card' }, [
+				var canDrill = isAuthorizedPath(d.mount);
+				var card = E('div', {
+					'class': 'zf2-card' + (canDrill ? ' zf2-disk-clickable' : ''),
+					'tabindex': canDrill ? '0' : null,
+					'role': canDrill ? 'button' : null,
+					'click': canDrill ? function() { loadTreemap(d.mount); } : null
+				}, [
 					E('div', { 'class': 'zf2-card-head' }, [
 						E('strong', {}, d.mount),
-						E('span', { 'class': 'zf2-pill' }, d.used_pct + '% 已用')
+						E('span', { 'class': 'zf2-pill' }, d.used_pct + '% 已用' + (canDrill ? ' · 点击分析' : ''))
 					]),
 					E('div', { 'class': 'zf2-muted' }, d.device + ' · 可用 ' + fmtSize(d.avail_kb * 1024) + ' / 共 ' + fmtSize(d.total_kb * 1024)),
 					E('div', { 'class': 'zf2-dbar' }, [ E('i', { 'style': 'width:' + Math.min(100, d.used_pct) + '%' }) ])
-				]));
+				]);
+				grid.appendChild(card);
 			});
+
 			bodyHost.appendChild(grid);
+			bodyHost.appendChild(tmCard);
+			if (tmCache && tmCache.path === tmPath) renderTreemapPanel(tmCache);
+			else loadTreemap(tmPath);
 		}
 
 		function paintTab() {

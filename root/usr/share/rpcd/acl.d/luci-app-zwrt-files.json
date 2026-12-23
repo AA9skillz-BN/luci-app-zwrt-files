@@ -3,7 +3,7 @@
 		"description": "Grant access to ZWRT Web File Manager within authorized root paths",
 		"read": {
 			"ubus": {
-				"luci.zwrt_files": [ "roots", "list", "read_text", "read_stream", "disks", "share_list" ]
+				"luci.zwrt_files": [ "roots", "list", "du", "read_text", "read_stream", "disks", "share_list" ]
 			}
 		},
 		"write": {
@@ -29,7 +29,7 @@
 		"description": "Grant access to ZWRT File Manager disk & mount overview",
 		"read": {
 			"ubus": {
-				"luci.zwrt_files": [ "disks" ]
+				"luci.zwrt_files": [ "disks", "du" ]
 			}
 		}
 	}

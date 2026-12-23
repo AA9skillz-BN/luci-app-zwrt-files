@@ -1,6 +1,6 @@
 'use strict';
 
-import { readfile, writefile, stat, lsdir, mkdir, unlink, rename, access, popen, realpath } from 'fs';
+import { readfile, writefile, stat, lstat, lsdir, mkdir, unlink, rename, access, popen, realpath } from 'fs';
 import { cursor } from 'uci';
 
 const SYSROOT = getenv('ZWRT_FILES_SYSROOT') || '';
@@ -101,7 +101,7 @@ const methods = {
 					exists: !!(st && st.type == 'directory')
 				});
 			}
-			return { ok: true, version: '1.0.0', roots: items, max_edit_bytes: maxEditBytes() };
+			return { ok: true, version: '1.1.0', roots: items, max_edit_bytes: maxEditBytes() };
 		}
 	},
 
@@ -135,6 +135,137 @@ const methods = {
 				return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
 			});
 			return { ok: true, path: res.logical, root: res.root, entries };
+		}
+	},
+
+	du: {
+		args: { path: '' },
+		call: function(req) {
+			let res = resolveSandboxed(req.args.path, false);
+			if (!res) return { ok: false, error: 'outside_sandbox' };
+			let rootSt = lstat(res.host);
+			if (!rootSt || rootSt.type != 'directory')
+				return { ok: false, error: 'not_a_directory' };
+
+			const MAX_DEPTH = 3;
+			const MAX_ENTRIES = 4000;
+			let baseDev = rootSt.dev;
+			let scanned = 0;
+			let truncated = false;
+			let names = lsdir(res.host) || [];
+			let rawItems = [];
+			let totalBytes = 0;
+
+			for (let name in names) {
+				if (name == '.' || name == '..') continue;
+				if (scanned >= MAX_ENTRIES) {
+					truncated = true;
+					break;
+				}
+				scanned++;
+				let full = res.host + '/' + name;
+				let est = lstat(full);
+				if (!est) continue;
+				let logicalChild = (res.logical == '/' ? '' : res.logical) + '/' + name;
+
+				if (est.type == 'file') {
+					let sz = est.size || 0;
+					totalBytes += sz;
+					push(rawItems, {
+						name,
+						path: logicalChild,
+						type: 'file',
+						bytes: sz,
+						drillable: false,
+						is_mount: false
+					});
+				} else if (est.type == 'directory') {
+					let childDev = est.dev;
+					let isMount = (baseDev != null && childDev != null && childDev != baseDev);
+					let dirBytes = 0;
+					let childCnt = 0;
+					let stack = [ { dir: full, depth: 1 } ];
+					while (length(stack) > 0) {
+						if (scanned >= MAX_ENTRIES) {
+							truncated = true;
+							break;
+						}
+						let frame = pop(stack);
+						let kids = lsdir(frame.dir) || [];
+						for (let k in kids) {
+							if (k == '.' || k == '..') continue;
+							if (scanned >= MAX_ENTRIES) {
+								truncated = true;
+								break;
+							}
+							scanned++;
+							let kf = frame.dir + '/' + k;
+							let kst = lstat(kf);
+							if (!kst) continue;
+							if (kst.type == 'file') {
+								dirBytes += (kst.size || 0);
+								childCnt++;
+							} else if (kst.type == 'directory') {
+								childCnt++;
+								if (frame.depth < MAX_DEPTH && (childDev == null || kst.dev == null || kst.dev == childDev))
+									push(stack, { dir: kf, depth: frame.depth + 1 });
+							}
+						}
+					}
+					totalBytes += dirBytes;
+					push(rawItems, {
+						name,
+						path: logicalChild,
+						type: 'directory',
+						bytes: dirBytes,
+						children_count: childCnt,
+						drillable: true,
+						is_mount: isMount
+					});
+				} else {
+					push(rawItems, {
+						name,
+						path: logicalChild,
+						type: est.type || 'link',
+						bytes: 0,
+						drillable: false,
+						is_mount: false
+					});
+				}
+			}
+
+			sort(rawItems, function(a, b) {
+				if (b.bytes != a.bytes) return b.bytes - a.bytes;
+				return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
+			});
+
+			let items = rawItems;
+			if (length(rawItems) > 30) {
+				items = slice(rawItems, 0, 30);
+				let restBytes = 0;
+				let restCnt = 0;
+				for (let i = 30; i < length(rawItems); i++) {
+					restBytes += rawItems[i].bytes;
+					restCnt++;
+				}
+				push(items, {
+					name: '其他 ' + restCnt + ' 项',
+					path: '',
+					type: 'other',
+					bytes: restBytes,
+					drillable: false,
+					is_mount: false
+				});
+			}
+
+			return {
+				ok: true,
+				path: res.logical,
+				root: res.root,
+				total_bytes: totalBytes,
+				truncated,
+				items
+			};
 		}
 	},
 
