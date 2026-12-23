@@ -46,10 +46,14 @@ class ZwrtFilesTests(unittest.TestCase):
         self.assertIn("version: '1.1.0'", uc)
         self.assertIn("lstat", uc)
         self.assertIn("du:", uc)
+        self.assertIn("function devKey(", uc, "ucode lstat().dev is an object; must compare scalar devKey")
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-files/overview.js").read_text(encoding="utf-8")
-        for tok in ("?v=1.1.0", "computeTreemapLayout", "buildUploadSparkline", "method: 'du'"):
+        for tok in ("?v=1.1.0", "computeTreemapLayout", "buildUploadSparkline", "method: 'du'", 'overflow="hidden"', "tmReqId", "刷新"):
             self.assertIn(tok, ov_js)
+        self.assertIn("zf2-disk-clickable", ov_js)
+        self.assertRegex(ov_js, r"zf2-disk-clickable[\s\S]{0,400}'keydown'", "clickable mount cards must support Enter/Space")
+        self.assertGreaterEqual(ov_js.count("tmCache = null"), 4, "must invalidate tmCache after Tab 1 file mutations")
 
         if NODE:
             js = subprocess.run(
@@ -187,8 +191,9 @@ export function cursor() {
             (sr / "etc/init.d/ksmbd").write_text("#!/bin/sh\n", encoding="utf-8")
             (sr / "etc/passwd").write_text("root:x:0:0\n" * 200, encoding="utf-8")
             (sr / "mnt/big.bin").write_bytes(b"A" * 4096)
-            (sr / "mnt/sub").mkdir(parents=True)
+            (sr / "mnt/sub/nested").mkdir(parents=True)
             (sr / "mnt/sub/inner.bin").write_bytes(b"B" * 8192)
+            (sr / "mnt/sub/nested/deep.bin").write_bytes(b"C" * 2048)
             os.symlink(str(sr / "etc/passwd"), str(sr / "mnt/leak_link"))
             os.symlink(str(sr / "mnt"), str(sr / "mnt/loop_link"))
             harness = root / "run.uc"
@@ -231,7 +236,9 @@ print(sprintf('%J\\n', {{ rts, esc, mk, wr, rd, ls, duEsc, duMnt, shAdd, shEsc, 
             self.assertTrue(out["duMnt"]["ok"])
             self.assertFalse(out["duMnt"]["truncated"])
             du_items = {it["name"]: it for it in out["duMnt"]["items"]}
-            self.assertEqual(du_items["sub"]["bytes"], 8192)
+            # Critical #1: depth-2 file included & normal subfolder NOT misclassified as mountpoint
+            self.assertEqual(du_items["sub"]["bytes"], 10240)
+            self.assertFalse(du_items["sub"]["is_mount"])
             self.assertTrue(du_items["sub"]["drillable"])
             self.assertEqual(du_items["big.bin"]["bytes"], 4096)
             self.assertEqual(du_items["docs"]["bytes"], 10)
@@ -288,6 +295,7 @@ assert.ok(Math.abs(areaSum - 720 * 260) < 100, 'Treemap area sum should fill vie
 
 const tmSvg = mod.renderTreemapSvg(rects, 720, 260);
 assert.ok(tmSvg.includes('<svg') && tmSvg.includes('zf2-tm-tile'));
+assert.ok(tmSvg.includes('overflow="hidden"'), 'Treemap tile labels must be clipped inside tile bounds');
 assert.ok(!tmSvg.includes('<img src=x'), 'XSS must be escaped in Treemap SVG');
 assert.ok(tmSvg.includes('&lt;img'));
 assert.ok(!tmSvg.includes('NaN'));

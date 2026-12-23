@@ -90,6 +90,13 @@ function isSafeShareName(s) {
 	return type(s) == 'string' && length(s) >= 1 && length(s) <= 48 && !!match(s, /^[A-Za-z0-9._-]+$/);
 }
 
+function devKey(st) {
+	if (!st || st.dev == null) return null;
+	if (type(st.dev) == 'object')
+		return '' + (st.dev.major ?? '') + ':' + (st.dev.minor ?? '');
+	return '' + st.dev;
+}
+
 const methods = {
 	roots: {
 		call: function() {
@@ -149,7 +156,7 @@ const methods = {
 
 			const MAX_DEPTH = 3;
 			const MAX_ENTRIES = 4000;
-			let baseDev = rootSt.dev;
+			let baseDev = devKey(rootSt);
 			let scanned = 0;
 			let truncated = false;
 			let names = lsdir(res.host) || [];
@@ -180,7 +187,7 @@ const methods = {
 						is_mount: false
 					});
 				} else if (est.type == 'directory') {
-					let childDev = est.dev;
+					let childDev = devKey(est);
 					let isMount = (baseDev != null && childDev != null && childDev != baseDev);
 					let dirBytes = 0;
 					let childCnt = 0;
@@ -207,7 +214,8 @@ const methods = {
 								childCnt++;
 							} else if (kst.type == 'directory') {
 								childCnt++;
-								if (frame.depth < MAX_DEPTH && (childDev == null || kst.dev == null || kst.dev == childDev))
+								let kDev = devKey(kst);
+								if (frame.depth < MAX_DEPTH && (childDev == null || kDev == null || kDev == childDev))
 									push(stack, { dir: kf, depth: frame.depth + 1 });
 							}
 						}

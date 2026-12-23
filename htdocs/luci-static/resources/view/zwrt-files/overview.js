@@ -175,6 +175,20 @@ function computeTreemapLayout(items, width, height) {
 	return out;
 }
 
+function truncateVisual(s, maxUnits) {
+	s = String(s || '');
+	var used = 0;
+	var out = '';
+	for (var i = 0; i < s.length; i++) {
+		var w = s.charCodeAt(i) > 0x2e7f ? 1.85 : 1;
+		if (used + w > maxUnits)
+			return out ? (out + '…') : s.slice(0, 1);
+		out += s[i];
+		used += w;
+	}
+	return s;
+}
+
 function renderTreemapSvg(rects, width, height) {
 	var W = Number(width || 720);
 	var H = Number(height || 260);
@@ -194,13 +208,14 @@ function renderTreemapSvg(rects, width, height) {
 
 		var labelSvg = '';
 		if (r.w >= 62 && r.h >= 28) {
-			var maxChars = Math.max(4, Math.floor((r.w - 14) / 7.2));
-			var disp = (name + badge);
-			if (disp.length > maxChars) disp = disp.slice(0, maxChars - 1) + '…';
-			labelSvg += '<text class="zf2-tm-name" x="' + (r.x + 8).toFixed(1) + '" y="' + (r.y + 18).toFixed(1) + '">' + escHtml(disp) + '</text>';
-			if (r.h >= 44) {
-				labelSvg += '<text class="zf2-tm-size" x="' + (r.x + 8).toFixed(1) + '" y="' + (r.y + 33).toFixed(1) + '">' + escHtml(fmtSize(it.bytes) + ' · ' + r.pct + '%') + '</text>';
+			var maxUnits = Math.max(4, (r.w - 16) / 6.8);
+			var disp = truncateVisual(name + badge, maxUnits);
+			var inner = '<text class="zf2-tm-name" x="7" y="16.5">' + escHtml(disp) + '</text>';
+			if (r.w >= 88 && r.h >= 44) {
+				var szLine = truncateVisual(fmtSize(it.bytes) + ' · ' + r.pct + '%', Math.max(6, (r.w - 16) / 5.9));
+				inner += '<text class="zf2-tm-size" x="7" y="31.5">' + escHtml(szLine) + '</text>';
 			}
+			labelSvg = '<svg x="' + tx + '" y="' + ty + '" width="' + tw + '" height="' + th + '" overflow="hidden">' + inner + '</svg>';
 		}
 
 		tilesSvg += '<g class="zf2-tm-tile is-cat-' + escHtml(r.category) + (isDir ? ' is-drillable' : '') + '" tabindex="0" role="button" data-tidx="' + i + '" aria-label="' + escHtml(aria) + '">' +
@@ -294,6 +309,7 @@ return view.extend({
 		var curRoot = curPath;
 		var tmPath = curPath;
 		var tmCache = null;
+		var tmReqId = 0;
 
 		var root = E('div', { 'class': 'zf2-page' });
 		var bodyHost = E('div', { 'class': 'zf2-body' });
@@ -382,6 +398,7 @@ return view.extend({
 				if (xhr.status === 200 && resp.ok) {
 					var elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
 					var avgBps = (resp.bytes || file.size || 0) / elapsedSec;
+					tmCache = null;
 					if (window.zwToast) window.zwToast('上传成功：' + file.name + ' (' + fmtSize(resp.bytes) + ' · 均值 ' + fmtSize(avgBps) + '/s)', 'ok');
 					loadDir(curPath);
 				} else {
@@ -416,6 +433,7 @@ return view.extend({
 								return;
 							}
 							ui.hideModal();
+							tmCache = null;
 							if (window.zwToast) window.zwToast('文件已保存 (' + fmtSize(r.bytes) + ')', 'ok');
 							loadDir(curPath);
 						});
@@ -489,6 +507,7 @@ return view.extend({
 											callMkdir(curPath, nm).then(function(r) {
 												ui.hideModal();
 												if (r && r.ok) {
+													tmCache = null;
 													if (window.zwToast) window.zwToast('已创建目录：' + nm, 'ok');
 													loadDir(curPath);
 												} else if (window.zwToast) {
@@ -536,7 +555,7 @@ return view.extend({
 											if (!nv || nv === item.name) { ui.hideModal(); return; }
 											callRename(item.path, nv).then(function(r) {
 												ui.hideModal();
-												if (r && r.ok) loadDir(curPath);
+												if (r && r.ok) { tmCache = null; loadDir(curPath); }
 												else if (window.zwToast) window.zwToast('重命名失败：' + ((r && r.error) || ''), 'error');
 											});
 										}
@@ -551,6 +570,7 @@ return view.extend({
 						'click': function() {
 							callRemove(item.path).then(function(r) {
 								if (r && r.ok) {
+									tmCache = null;
 									if (window.zwToast) window.zwToast('已删除：' + item.name, 'ok');
 									loadDir(curPath);
 								} else if (window.zwToast) {
@@ -777,6 +797,11 @@ return view.extend({
 				headActs.push(E('button', {
 					'type': 'button',
 					'class': 'btn',
+					'click': function() { tmCache = null; loadTreemap(tmPath); }
+				}, '刷新'));
+				headActs.push(E('button', {
+					'type': 'button',
+					'class': 'btn',
 					'click': function() {
 						curPath = tmPath;
 						activeTab = 'files';
@@ -863,11 +888,14 @@ return view.extend({
 			}
 
 			function loadTreemap(targetPath) {
+				var reqId = ++tmReqId;
 				tmPath = targetPath;
 				callDu(targetPath).then(function(res) {
+					if (reqId !== tmReqId) return;
 					tmCache = res;
 					renderTreemapPanel(res);
 				}).catch(function() {
+					if (reqId !== tmReqId) return;
 					renderTreemapPanel({ ok: false, error: 'rpc_failed' });
 				});
 			}
@@ -879,7 +907,13 @@ return view.extend({
 					'class': 'zf2-card' + (canDrill ? ' zf2-disk-clickable' : ''),
 					'tabindex': canDrill ? '0' : null,
 					'role': canDrill ? 'button' : null,
-					'click': canDrill ? function() { loadTreemap(d.mount); } : null
+					'click': canDrill ? function() { loadTreemap(d.mount); } : null,
+					'keydown': canDrill ? function(ev) {
+						if (ev.key === 'Enter' || ev.key === ' ') {
+							ev.preventDefault();
+							loadTreemap(d.mount);
+						}
+					} : null
 				}, [
 					E('div', { 'class': 'zf2-card-head' }, [
 						E('strong', {}, d.mount),
