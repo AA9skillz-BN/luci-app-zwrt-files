@@ -8,7 +8,7 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.zwrt_files": [ "write_text", "write_stream", "mkdir", "rename", "remove" ]
+				"luci.zwrt_files": [ "write_text", "write_stream", "mkdir", "rename", "remove", "copy", "move", "chmod", "extract", "compress", "disk_mount", "disk_eject" ]
 			}
 		}
 	},
@@ -26,7 +26,7 @@
 		}
 	},
 	"luci-app-zwrt-files-disk": {
-		"description": "Grant access to ZWRT File Manager disk & mount overview",
+		"description": "Grant access to ZWRT File Manager disk & mount overview (read-only)",
 		"read": {
 			"ubus": {
 				"luci.zwrt_files": [ "disks", "du" ]

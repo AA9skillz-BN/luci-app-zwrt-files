@@ -16,8 +16,15 @@ var callReadText = rpc.declare({ object: 'luci.zwrt_files', method: 'read_text',
 var callWriteText = rpc.declare({ object: 'luci.zwrt_files', method: 'write_text', params: [ 'path', 'content' ], expect: {} });
 var callMkdir = rpc.declare({ object: 'luci.zwrt_files', method: 'mkdir', params: [ 'path', 'name' ], expect: {} });
 var callRename = rpc.declare({ object: 'luci.zwrt_files', method: 'rename', params: [ 'path', 'new_name' ], expect: {} });
-var callRemove = rpc.declare({ object: 'luci.zwrt_files', method: 'remove', params: [ 'path' ], expect: {} });
+var callRemove = rpc.declare({ object: 'luci.zwrt_files', method: 'remove', params: [ 'path', 'recursive' ], expect: {} });
+var callCopy = rpc.declare({ object: 'luci.zwrt_files', method: 'copy', params: [ 'src', 'dst_dir', 'new_name' ], expect: {} });
+var callMove = rpc.declare({ object: 'luci.zwrt_files', method: 'move', params: [ 'src', 'dst_dir', 'new_name' ], expect: {} });
+var callChmod = rpc.declare({ object: 'luci.zwrt_files', method: 'chmod', params: [ 'path', 'mode' ], expect: {} });
+var callExtract = rpc.declare({ object: 'luci.zwrt_files', method: 'extract', params: [ 'path', 'dst_dir' ], expect: {} });
+var callCompress = rpc.declare({ object: 'luci.zwrt_files', method: 'compress', params: [ 'paths', 'dst_dir', 'name', 'format' ], expect: {} });
 var callDisks = rpc.declare({ object: 'luci.zwrt_files', method: 'disks', expect: {} });
+var callDiskMount = rpc.declare({ object: 'luci.zwrt_files', method: 'disk_mount', params: [ 'device' ], expect: {} });
+var callDiskEject = rpc.declare({ object: 'luci.zwrt_files', method: 'disk_eject', params: [ 'mount' ], expect: {} });
 var callShareList = rpc.declare({ object: 'luci.zwrt_files', method: 'share_list', expect: {} });
 var callShareService = rpc.declare({ object: 'luci.zwrt_files', method: 'share_service', params: [ 'enabled', 'workgroup', 'description' ], expect: {} });
 var callShareSave = rpc.declare({ object: 'luci.zwrt_files', method: 'share_save', params: [ 'section', 'name', 'path', 'read_only', 'guest_ok', 'users' ], expect: {} });
@@ -294,7 +301,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-files-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-files/overview.css') + '?v=1.1.0';
+			link.href = L.resource('view/zwrt-files/overview.css') + '?v=1.2.0';
 			document.head.appendChild(link);
 		}
 
@@ -307,6 +314,7 @@ return view.extend({
 		var curPath = (availRoots[0] && availRoots[0].path) || '/tmp';
 		var curEntries = [];
 		var curRoot = curPath;
+		var selectedPaths = {};
 		var tmPath = curPath;
 		var tmCache = null;
 		var tmReqId = 0;
@@ -341,6 +349,7 @@ return view.extend({
 				curPath = res.path;
 				curRoot = res.root || curPath;
 				curEntries = res.entries || [];
+				selectedPaths = {};
 				paintFilesTab();
 			});
 		}
@@ -415,7 +424,10 @@ return view.extend({
 		function openEditor(filePath) {
 			callReadText(filePath).then(function(res) {
 				if (!res || !res.ok) {
-					if (window.zwToast) window.zwToast('无法打开文本：' + ((res && res.error) || '文件过大或不可读'), 'warn');
+					var errMsg = (res && res.error === 'binary_file')
+						? '检测到二进制文件，请使用下载功能，避免文本编辑损坏文件'
+						: ('无法打开文本：' + ((res && res.error) || '文件过大或不可读'));
+					if (window.zwToast) window.zwToast(errMsg, 'warn');
 					return;
 				}
 				var ta = E('textarea', { 'class': 'zf2-editor', 'spellcheck': 'false' }, res.content || '');
@@ -492,6 +504,38 @@ return view.extend({
 						'type': 'button',
 						'class': 'btn',
 						'click': function() {
+							var fInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '输入新文件名（如 notes.txt）' });
+							ui.showModal('新建文件', [
+								fInp,
+								E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+									E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
+									' ',
+									E('button', {
+										'type': 'button',
+										'class': 'btn cbi-button-apply',
+										'click': function() {
+											var nm = (fInp.value || '').trim();
+											if (!nm) return;
+											var fp = (curPath === '/' ? '' : curPath) + '/' + nm;
+											callWriteText(fp, '').then(function(r) {
+												ui.hideModal();
+												if (r && r.ok) {
+													tmCache = null;
+													loadDir(curPath).then(function() { openEditor(fp); });
+												} else if (window.zwToast) {
+													window.zwToast('创建失败：' + ((r && r.error) || ''), 'error');
+												}
+											});
+										}
+									}, '创建并编辑')
+								])
+							]);
+						}
+					}, '+ 新建文件'),
+					E('button', {
+						'type': 'button',
+						'class': 'btn',
+						'click': function() {
 							var nInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '输入新文件夹名称' });
 							ui.showModal('新建文件夹', [
 								nInp,
@@ -523,27 +567,17 @@ return view.extend({
 				])
 			]);
 
-			var tbl = E('div', { 'class': 'zf2-list' });
-			if (!curEntries.length) {
-				tbl.appendChild(E('div', { 'class': 'zf2-empty' }, '空目录 — 可点击右上角“流式上传文件”或直接拖拽文件到此区域'));
-			} else {
-				curEntries.forEach(function(item) {
-					var isDir = item.type === 'directory';
-					var rowActs = [];
-					if (isDir) {
-						rowActs.push(E('button', { 'type': 'button', 'class': 'btn', 'click': function() { loadDir(item.path); } }, '打开'));
-					} else {
-						if (item.size <= (rootsInfo.max_edit_bytes || 262144))
-							rowActs.push(E('button', { 'type': 'button', 'class': 'btn', 'click': function() { openEditor(item.path); } }, '编辑'));
-						rowActs.push(E('a', { 'class': 'btn', 'href': streamUrl(item.path, true), 'download': item.name }, '下载'));
-					}
-					rowActs.push(E('button', {
+			var selKeys = Object.keys(selectedPaths).filter(function(k) { return !!selectedPaths[k]; });
+			var batchBar = selKeys.length ? E('div', { 'class': 'zf2-batch-bar' }, [
+				E('span', {}, '已选 ' + selKeys.length + ' 项'),
+				E('div', { 'class': 'zf2-acts' }, [
+					E('button', {
 						'type': 'button',
 						'class': 'btn',
 						'click': function() {
-							var rInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': item.name });
-							ui.showModal('重命名', [
-								rInp,
+							var nInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': 'archive-' + Math.floor(Date.now() / 1000) + '.tar.gz' });
+							ui.showModal('批量压缩为 .tar.gz', [
+								nInp,
 								E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
 									E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
 									' ',
@@ -551,44 +585,245 @@ return view.extend({
 										'type': 'button',
 										'class': 'btn cbi-button-apply',
 										'click': function() {
-											var nv = (rInp.value || '').trim();
-											if (!nv || nv === item.name) { ui.hideModal(); return; }
-											callRename(item.path, nv).then(function(r) {
+											var nm = (nInp.value || '').trim();
+											if (!nm) return;
+											callCompress(selKeys, curPath, nm, 'tar.gz').then(function(r) {
+												ui.hideModal();
+												if (r && r.ok) { tmCache = null; if (window.zwToast) window.zwToast('已压缩：' + nm, 'ok'); loadDir(curPath); }
+												else if (window.zwToast) window.zwToast('压缩失败：' + ((r && r.error) || ''), 'error');
+											});
+										}
+									}, '开始压缩')
+								])
+							]);
+						}
+					}, '批量压缩 .tar.gz'),
+					E('button', {
+						'type': 'button',
+						'class': 'btn',
+						'click': function() {
+							var dInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': curPath, 'placeholder': '目标沙箱目录（如 /mnt/docs）' });
+							ui.showModal('批量移动到目录', [
+								dInp,
+								E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+									E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
+									' ',
+									E('button', {
+										'type': 'button',
+										'class': 'btn cbi-button-apply',
+										'click': function() {
+											var dst = (dInp.value || '').trim();
+											if (!dst) return;
+											Promise.all(selKeys.map(function(p) { return callMove(p, dst, ''); })).then(function() {
+												ui.hideModal();
+												tmCache = null;
+												if (window.zwToast) window.zwToast('批量移动完成', 'ok');
+												loadDir(curPath);
+											});
+										}
+									}, '确认移动')
+								])
+							]);
+						}
+					}, '批量移动'),
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button-negative',
+						'click': function() {
+							ui.showModal('确认批量删除', [
+								E('p', {}, '确定要删除所选的 ' + selKeys.length + ' 个项目（含非空子目录）吗？此操作不可撤销。'),
+								E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+									E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
+									' ',
+									E('button', {
+										'type': 'button',
+										'class': 'btn cbi-button-negative',
+										'click': function() {
+											Promise.all(selKeys.map(function(p) { return callRemove(p, true); })).then(function() {
+												ui.hideModal();
+												tmCache = null;
+												if (window.zwToast) window.zwToast('批量删除完成', 'ok');
+												loadDir(curPath);
+											});
+										}
+									}, '确认删除')
+								])
+							]);
+						}
+					}, '批量删除')
+				])
+			]) : null;
+
+			var tbl = E('div', { 'class': 'zf2-list' });
+			if (!curEntries.length) {
+				tbl.appendChild(E('div', { 'class': 'zf2-empty' }, '空目录 — 可点击右上角“流式上传文件”或直接拖拽文件到此区域'));
+			} else {
+				curEntries.forEach(function(item) {
+					var isDir = item.type === 'directory';
+					var isLink = !!item.is_link || item.type === 'link';
+					var isArch = !isDir && !isLink && /\.(tar\.gz|tgz|tar|zip)$/i.test(item.name || '');
+					var rowActs = [];
+					if (isDir) {
+						rowActs.push(E('button', { 'type': 'button', 'class': 'btn', 'click': function() { loadDir(item.path); } }, '打开'));
+					} else if (!isLink) {
+						if (item.size <= (rootsInfo.max_edit_bytes || 262144))
+							rowActs.push(E('button', { 'type': 'button', 'class': 'btn', 'click': function() { openEditor(item.path); } }, '编辑'));
+						if (isArch) {
+							rowActs.push(E('button', {
+								'type': 'button',
+								'class': 'btn',
+								'click': function() {
+									callExtract(item.path, curPath).then(function(r) {
+										if (r && r.ok) { tmCache = null; if (window.zwToast) window.zwToast('解压成功 (' + (r.entries || 0) + ' 项)', 'ok'); loadDir(curPath); }
+										else if (window.zwToast) window.zwToast('解压失败：' + ((r && r.error) || ''), 'error');
+									});
+								}
+							}, '解压'));
+						}
+						rowActs.push(E('a', { 'class': 'btn', 'href': streamUrl(item.path, true), 'download': item.name }, '下载'));
+					}
+					if (!isLink) {
+						rowActs.push(E('button', {
+							'type': 'button',
+							'class': 'btn',
+							'click': function() {
+								var dInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': curPath });
+								var nInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': item.name + '.copy' });
+								ui.showModal('复制到目录', [
+									E('div', { 'class': 'zf2-form' }, [
+										E('div', { 'class': 'zf2-field' }, [ E('label', {}, '目标目录'), dInp ]),
+										E('div', { 'class': 'zf2-field' }, [ E('label', {}, '目标名称'), nInp ])
+									]),
+									E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+										E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
+										' ',
+										E('button', {
+											'type': 'button',
+											'class': 'btn cbi-button-apply',
+											'click': function() {
+												callCopy(item.path, dInp.value.trim(), nInp.value.trim()).then(function(r) {
+													ui.hideModal();
+													if (r && r.ok) { tmCache = null; if (window.zwToast) window.zwToast('已复制', 'ok'); loadDir(curPath); }
+													else if (window.zwToast) window.zwToast('复制失败：' + ((r && r.error) || ''), 'error');
+												});
+											}
+										}, '复制')
+									])
+								]);
+							}
+						}, '复制'));
+						rowActs.push(E('button', {
+							'type': 'button',
+							'class': 'btn',
+							'click': function() {
+								var mInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': item.mode || (isDir ? '0755' : '0644') });
+								ui.showModal('修改权限 (chmod)', [
+									mInp,
+									E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+										E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
+										' ',
+										E('button', {
+											'type': 'button',
+											'class': 'btn cbi-button-apply',
+											'click': function() {
+												callChmod(item.path, mInp.value.trim()).then(function(r) {
+													ui.hideModal();
+													if (r && r.ok) { if (window.zwToast) window.zwToast('权限已更新为 ' + r.mode, 'ok'); loadDir(curPath); }
+													else if (window.zwToast) window.zwToast('修改失败：' + ((r && r.error) || ''), 'error');
+												});
+											}
+										}, '确定')
+									])
+								]);
+							}
+						}, '权限'));
+					}
+					rowActs.push(E('button', {
+						'type': 'button',
+						'class': 'btn',
+						'click': function() {
+							var dInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': curPath });
+							var nInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': item.name });
+							ui.showModal('移动 / 重命名', [
+								E('div', { 'class': 'zf2-form' }, [
+									E('div', { 'class': 'zf2-field' }, [ E('label', {}, '目标目录'), dInp ]),
+									E('div', { 'class': 'zf2-field' }, [ E('label', {}, '目标名称'), nInp ])
+								]),
+								E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+									E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
+									' ',
+									E('button', {
+										'type': 'button',
+										'class': 'btn cbi-button-apply',
+										'click': function() {
+											var dst = (dInp.value || '').trim();
+											var nv = (nInp.value || '').trim();
+											if (!nv) { ui.hideModal(); return; }
+											var pCall = (dst === curPath) ? callRename(item.path, nv) : callMove(item.path, dst, nv);
+											pCall.then(function(r) {
 												ui.hideModal();
 												if (r && r.ok) { tmCache = null; loadDir(curPath); }
-												else if (window.zwToast) window.zwToast('重命名失败：' + ((r && r.error) || ''), 'error');
+												else if (window.zwToast) window.zwToast('操作失败：' + ((r && r.error) || ''), 'error');
 											});
 										}
 									}, '确定')
 								])
 							]);
 						}
-					}, '改名'));
+					}, '移动/改名'));
 					rowActs.push(E('button', {
 						'type': 'button',
 						'class': 'btn cbi-button-negative',
 						'click': function() {
-							callRemove(item.path).then(function(r) {
+							callRemove(item.path, false).then(function(r) {
 								if (r && r.ok) {
 									tmCache = null;
 									if (window.zwToast) window.zwToast('已删除：' + item.name, 'ok');
 									loadDir(curPath);
+								} else if (r && r.error === 'directory_not_empty') {
+									ui.showModal('确认递归删除非空目录', [
+										E('p', {}, '目录「' + item.name + '」非空。确认要递归删除该目录及其全部内容吗？此操作不可恢复。'),
+										E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+											E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, '取消'),
+											' ',
+											E('button', {
+												'type': 'button',
+												'class': 'btn cbi-button-negative',
+												'click': function() {
+													callRemove(item.path, true).then(function(r2) {
+														ui.hideModal();
+														if (r2 && r2.ok) { tmCache = null; if (window.zwToast) window.zwToast('已递归删除：' + item.name, 'ok'); loadDir(curPath); }
+														else if (window.zwToast) window.zwToast('删除失败：' + ((r2 && r2.error) || ''), 'error');
+													});
+												}
+											}, '确认递归删除')
+										])
+									]);
 								} else if (window.zwToast) {
-									window.zwToast('删除失败：' + ((r && r.error) || '目录非空'), 'error');
+									window.zwToast('删除失败：' + ((r && r.error) || ''), 'error');
 								}
 							});
 						}
 					}, '删除'));
 
+					var selCb = E('input', { 'type': 'checkbox', 'checked': selectedPaths[item.path] ? 'checked' : null, 'aria-label': '选择 ' + item.name });
+					selCb.addEventListener('change', function() {
+						if (selCb.checked) selectedPaths[item.path] = true;
+						else delete selectedPaths[item.path];
+						paintFilesTab();
+					});
+
 					tbl.appendChild(E('div', { 'class': 'zf2-row' }, [
 						E('div', { 'class': 'zf2-row-main' }, [
-							E('span', { 'class': 'zf2-ico ' + (isDir ? 'is-dir' : 'is-file') }, isDir ? 'DIR' : 'FILE'),
+							selCb,
+							E('span', { 'class': 'zf2-ico ' + (isDir ? 'is-dir' : 'is-file') }, isDir ? 'DIR' : (isLink ? 'LINK' : 'FILE')),
 							isDir
 								? E('button', { 'type': 'button', 'class': 'zf2-link', 'click': function() { loadDir(item.path); } }, item.name)
 								: E('span', { 'class': 'zf2-fname' }, item.name)
 						]),
 						E('div', { 'class': 'zf2-row-meta' }, [
-							E('span', {}, isDir ? '目录' : fmtSize(item.size)),
+							item.mode ? E('span', {}, item.mode) : '',
+							E('span', {}, isDir ? '目录' : (isLink ? '软链' : fmtSize(item.size))),
 							E('span', {}, fmtTime(item.mtime))
 						]),
 						E('div', { 'class': 'zf2-row-acts' }, rowActs)
@@ -607,6 +842,7 @@ return view.extend({
 
 			bodyHost.appendChild(rootBar);
 			bodyHost.appendChild(actionBar);
+			if (batchBar) bodyHost.appendChild(batchBar);
 			bodyHost.appendChild(progEl);
 			bodyHost.appendChild(tbl);
 		}
@@ -903,6 +1139,25 @@ return view.extend({
 			var grid = E('div', { 'class': 'zf2-disk-grid' });
 			(disksInfo.disks || []).forEach(function(d) {
 				var canDrill = isAuthorizedPath(d.mount);
+				var smartPill = (d.smart && (d.smart.health || d.smart.temp_c != null))
+					? E('span', { 'class': 'zf2-pill ' + (d.smart.health === 'PASSED' ? 'is-ok' : '') },
+						'SMART ' + (d.smart.health || '') + (d.smart.temp_c != null ? (' · ' + d.smart.temp_c + '°C') : ''))
+					: '';
+				var ejectBtn = d.ejectable ? E('button', {
+					'type': 'button',
+					'class': 'btn',
+					'click': function(ev) {
+						ev.stopPropagation();
+						callDiskEject(d.mount).then(function(r) {
+							if (r && r.ok) {
+								if (window.zwToast) window.zwToast('已安全弹出：' + d.mount, 'ok');
+								callDisks().then(function(fresh) { disksInfo = fresh; paintDisksTab(); });
+							} else if (window.zwToast) {
+								window.zwToast('弹出失败：' + ((r && r.error === 'device_busy') ? '设备正被占用（请先关闭文件或暂停 ksmbd 共享）' : ((r && r.error) || '')), 'error');
+							}
+						});
+					}
+				}, '安全弹出') : '';
 				var card = E('div', {
 					'class': 'zf2-card' + (canDrill ? ' zf2-disk-clickable' : ''),
 					'tabindex': canDrill ? '0' : null,
@@ -917,7 +1172,11 @@ return view.extend({
 				}, [
 					E('div', { 'class': 'zf2-card-head' }, [
 						E('strong', {}, d.mount),
-						E('span', { 'class': 'zf2-pill' }, d.used_pct + '% 已用' + (canDrill ? ' · 点击分析' : ''))
+						E('div', { 'class': 'zf2-acts' }, [
+							smartPill,
+							E('span', { 'class': 'zf2-pill' }, d.used_pct + '% 已用' + (canDrill ? ' · 点击分析' : '')),
+							ejectBtn
+						])
 					]),
 					E('div', { 'class': 'zf2-muted' }, d.device + ' · 可用 ' + fmtSize(d.avail_kb * 1024) + ' / 共 ' + fmtSize(d.total_kb * 1024)),
 					E('div', { 'class': 'zf2-dbar' }, [ E('i', { 'style': 'width:' + Math.min(100, d.used_pct) + '%' }) ])
@@ -926,6 +1185,44 @@ return view.extend({
 			});
 
 			bodyHost.appendChild(grid);
+
+			var unmountedUsb = (disksInfo.block_devices || []).filter(function(b) { return b && b.mountable && !b.mounted && !b.is_system_disk; });
+			if (unmountedUsb.length) {
+				var usbCard = E('section', { 'class': 'zf2-card' }, [
+					E('div', { 'class': 'zf2-card-head' }, [
+						E('h4', {}, '检测到未挂载的外置 USB 存储分区'),
+						E('span', { 'class': 'zf2-pill' }, unmountedUsb.length + ' 个可用')
+					]),
+					E('div', { 'class': 'zf2-list' }, unmountedUsb.map(function(b) {
+						return E('div', { 'class': 'zf2-row' }, [
+							E('div', { 'class': 'zf2-row-main' }, [
+								E('strong', {}, b.device),
+								b.label ? E('span', { 'class': 'zf2-pill' }, b.label) : '',
+								E('span', { 'class': 'zf2-pill' }, (b.fstype || 'unknown').toUpperCase()),
+								b.smart && b.smart.health ? E('span', { 'class': 'zf2-pill is-ok' }, 'SMART ' + b.smart.health + (b.smart.temp_c != null ? (' · ' + b.smart.temp_c + '°C') : '')) : ''
+							]),
+							E('div', { 'class': 'zf2-row-acts' }, [
+								E('button', {
+									'type': 'button',
+									'class': 'btn cbi-button-apply',
+									'click': function() {
+										callDiskMount(b.device).then(function(r) {
+											if (r && r.ok) {
+												if (window.zwToast) window.zwToast('已挂载至 ' + r.mount, 'ok');
+												callDisks().then(function(fresh) { disksInfo = fresh; paintDisksTab(); });
+											} else if (window.zwToast) {
+												window.zwToast('挂载失败：' + ((r && r.error) || ''), 'error');
+											}
+										});
+									}
+								}, '挂载到 /mnt')
+							])
+						]);
+					}))
+				]);
+				bodyHost.appendChild(usbCard);
+			}
+
 			bodyHost.appendChild(tmCard);
 			if (tmCache && tmCache.path === tmPath) renderTreemapPanel(tmCache);
 			else loadTreemap(tmPath);
