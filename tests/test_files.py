@@ -48,6 +48,8 @@ class ZwrtFilesTests(unittest.TestCase):
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-files.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
+        self.assertNotRegex(uc, r"/[^/\n]*(\+\?|\*\?|\?\?)[^/\n]*/", "ucode uses POSIX ERE; lazy quantifiers fail")
+        self.assertNotRegex(uc, r"\[[^\]\n]*\\s[^\]\n]*\]", "ucode POSIX ERE treats \\s inside [...] literally")
         self.assertIn("version: '1.2.0'", uc)
         self.assertIn("lstat", uc)
         self.assertIn("du:", uc)
@@ -55,10 +57,11 @@ class ZwrtFilesTests(unittest.TestCase):
         self.assertIn("isBinaryContent", uc)
         self.assertIn("disk_mount:", uc)
         self.assertIn("disk_eject:", uc)
+        self.assertIn("__RC__:", uc, "archive inspection must check command exit status")
         self.assertIn("function devKey(", uc, "ucode lstat().dev is an object; must compare scalar devKey")
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-files/overview.js").read_text(encoding="utf-8")
-        for tok in ("?v=1.2.0", "computeTreemapLayout", "buildUploadSparkline", "method: 'du'", 'overflow="hidden"', "tmReqId", "刷新", "新建文件", "批量删除", "安全弹出", "挂载到 /mnt"):
+        for tok in ("?v=1.2.0", "computeTreemapLayout", "buildUploadSparkline", "method: 'du'", 'overflow="hidden"', "tmReqId", "刷新", "新建文件", "批量删除", "安全弹出", "挂载到 /mnt", "已存在同名文件", "项失败"):
             self.assertIn(tok, ov_js)
         self.assertIn("zf2-disk-clickable", ov_js)
         self.assertRegex(ov_js, r"zf2-disk-clickable[\s\S]{0,400}'keydown'", "clickable mount cards must support Enter/Space")
@@ -184,7 +187,7 @@ class ZwrtFilesTests(unittest.TestCase):
                 )
                 self.assertIn(b"400 Bad Request", r_badq.stdout, f"failed to reject {bad_q}")
 
-            # JSON escaping on quote-bearing filename
+            # JSON escaping on quote-bearing & UTF-8 Chinese filename (Important #1)
             r_qjson = subprocess.run(
                 ["sh", cgi],
                 env=dict(base_env, REQUEST_METHOD="POST", QUERY_STRING="path=/mnt/a%22b.bin", HTTP_X_ZWRT_SESSION="tok999", CONTENT_LENGTH="3"),
@@ -196,7 +199,18 @@ class ZwrtFilesTests(unittest.TestCase):
             self.assertTrue(qobj["ok"])
             self.assertEqual(qobj["path"], '/mnt/a"b.bin')
 
-            # Upload size limit (1 MiB) & free-space guard (507)
+            r_utf8 = subprocess.run(
+                ["sh", cgi],
+                env=dict(base_env, REQUEST_METHOD="POST", QUERY_STRING="path=/mnt/%E4%B8%AD%E6%96%87.txt", HTTP_X_ZWRT_SESSION="tok999", CONTENT_LENGTH="2"),
+                input=b"ok",
+                capture_output=True,
+            )
+            _, u8body = r_utf8.stdout.split(b"\r\n\r\n", 1)
+            u8obj = json.loads(u8body.decode("utf-8"))
+            self.assertTrue(u8obj["ok"])
+            self.assertEqual(u8obj["path"], "/mnt/中文.txt")
+
+            # Upload size limit (1 MiB) & free-space guard (507, including headerless streaming cap: Important #3)
             (sr / "etc/config/zwrt_files").write_text("config settings 'main'\n\tlist root '/mnt'\n\toption max_upload_mb '1'\n", encoding="utf-8")
             r_413_cl = subprocess.run(
                 ["sh", cgi],
@@ -214,6 +228,15 @@ class ZwrtFilesTests(unittest.TestCase):
             )
             self.assertTrue(b"413 Payload Too Large" in r_413_stream.stdout or b"411 Length Required" in r_413_stream.stdout, r_413_stream.stdout)
             self.assertFalse((sr / "mnt/huge2.bin").exists())
+
+            r_507_stream = subprocess.run(
+                ["sh", cgi],
+                env=dict(base_env, REQUEST_METHOD="POST", QUERY_STRING="path=/mnt/tight.bin", HTTP_X_ZWRT_SESSION="tok999", ZWRT_FILES_MOCK_AVAIL_KB="32", ZWRT_FILES_RESERVE_KB="16"),
+                input=b"T" * 65536,
+                capture_output=True,
+            )
+            self.assertTrue(b"507 Insufficient Storage" in r_507_stream.stdout or b"411 Length Required" in r_507_stream.stdout, r_507_stream.stdout)
+            self.assertFalse((sr / "mnt/tight.bin").exists())
 
             r_507 = subprocess.run(
                 ["sh", cgi],
@@ -298,7 +321,8 @@ export function cursor() {
                 ti.linkname = "/etc/passwd"
                 tf.addfile(ti)
 
-            # Mock block info, mounts, and SMART readout for USB disk tests
+            # Mock block info, mounts (OpenWrt /dev/loop0 overlay setup for Important #2!), and SMART readout
+            (sr / "mnt/corrupt.tar.gz").write_bytes(b"not a valid gzip tarball")
             (sr / "tmp/mock-block-info").write_text(
                 '/dev/mmcblk0p5: UUID="1111" LABEL="boot" TYPE="ext4"\n'
                 '/dev/mmcblk0p6: UUID="2222" LABEL="rootfs_data" MOUNT="/overlay" TYPE="f2fs"\n'
@@ -307,7 +331,7 @@ export function cursor() {
                 encoding="utf-8",
             )
             (sr / "tmp/mock-proc-mounts").write_text(
-                "/dev/mmcblk0p6 /overlay f2fs rw 0 0\n"
+                "/dev/loop0 /overlay f2fs rw 0 0\n"
                 "/dev/sdb1 /mnt/usb1 exfat rw 0 0\n",
                 encoding="utf-8",
             )
@@ -329,6 +353,7 @@ let mk = m.mkdir.call({{ args: {{ path: '/mnt', name: 'docs' }} }});
 let wr = m.write_text.call({{ args: {{ path: '/mnt/docs/note.txt', content: 'hello zwrt' }} }});
 let rd = m.read_text.call({{ args: {{ path: '/mnt/docs/note.txt' }} }});
 let ls = m.list.call({{ args: {{ path: '/mnt/docs' }} }});
+let lsMnt = m.list.call({{ args: {{ path: '/mnt' }} }});
 let duEsc = m.du.call({{ args: {{ path: '/etc' }} }});
 let duMnt = m.du.call({{ args: {{ path: '/mnt' }} }});
 let chmSym = m.chmod.call({{ args: {{ path: '/mnt/dir_link', mode: '0777' }} }});
@@ -345,6 +370,7 @@ let cmpDash = m.compress.call({{ args: {{ paths: ['/mnt/dash/-rf.txt'], dst_dir:
 let extDash = m.extract.call({{ args: {{ path: '/mnt/dash_pack.tar.gz', dst_dir: '/mnt/unpacked' }} }});
 let extBadTrav = m.extract.call({{ args: {{ path: '/mnt/bad_trav.tar.gz', dst_dir: '/mnt/unpacked' }} }});
 let extBadSym = m.extract.call({{ args: {{ path: '/mnt/bad_sym.tar.gz', dst_dir: '/mnt/unpacked' }} }});
+let extCorrupt = m.extract.call({{ args: {{ path: '/mnt/corrupt.tar.gz', dst_dir: '/mnt/unpacked' }} }});
 let dsk = m.disks.call();
 let mntSys = m.disk_mount.call({{ args: {{ device: '/dev/mmcblk0p5' }} }});
 let mntWhole = m.disk_mount.call({{ args: {{ device: '/dev/sda' }} }});
@@ -356,7 +382,7 @@ let shAdd = m.share_save.call({{ args: {{ section: '', name: 'Media', path: '/mn
 let shEsc = m.share_save.call({{ args: {{ section: '', name: 'Bad', path: '/etc', read_only: false, guest_ok: true, users: '' }} }});
 let shLs = m.share_list.call();
 let shPw = m.share_password.call({{ args: {{ user: 'root', password: 'Password123' }} }});
-print(sprintf('%J\\n', {{ rts, esc, binRd, mk, wr, rd, ls, duEsc, duMnt, chmSym, chmOk, cpOk, cpSelf, mvOk, rmLinkRec, rmLeak, rmNonEmptyFail, rmNonEmptyOk, rmRootFail, cmpDash, extDash, extBadTrav, extBadSym, dsk, mntSys, mntWhole, mntUsb, ejSys, ejRoot, ejUsb, shAdd, shEsc, shLs, shPw }}));
+print(sprintf('%J\\n', {{ rts, esc, binRd, mk, wr, rd, ls, lsMnt, duEsc, duMnt, chmSym, chmOk, cpOk, cpSelf, mvOk, rmLinkRec, rmLeak, rmNonEmptyFail, rmNonEmptyOk, rmRootFail, cmpDash, extDash, extBadTrav, extBadSym, extCorrupt, dsk, mntSys, mntWhole, mntUsb, ejSys, ejRoot, ejUsb, shAdd, shEsc, shLs, shPw }}));
 """,
                 encoding="utf-8",
             )
@@ -377,6 +403,10 @@ print(sprintf('%J\\n', {{ rts, esc, binRd, mk, wr, rd, ls, duEsc, duMnt, chmSym,
             self.assertEqual(out["rd"]["content"], "hello zwrt")
             self.assertEqual(out["ls"]["entries"][0]["name"], "note.txt")
             self.assertIn("mode", out["ls"]["entries"][0])
+            # Re-graded Important #13: list must NOT leak symlink target size via stat()
+            mnt_by_name = {e["name"]: e for e in out["lsMnt"]["entries"]}
+            passwd_sz = (sr / "etc/passwd").stat().st_size
+            self.assertNotEqual(mnt_by_name["leak_link"]["size"], passwd_sz, "list must use lstat only for symlinks")
             self.assertFalse(out["duEsc"]["ok"])
             self.assertEqual(out["duEsc"]["error"], "outside_sandbox")
             self.assertTrue(out["duMnt"]["ok"])
@@ -417,6 +447,7 @@ print(sprintf('%J\\n', {{ rts, esc, binRd, mk, wr, rd, ls, duEsc, duMnt, chmSym,
             self.assertFalse((sr / "mnt/escaped.txt").exists())
             self.assertFalse(out["extBadSym"]["ok"])
             self.assertEqual(out["extBadSym"]["error"], "unsafe_archive_entry")
+            self.assertFalse(out["extCorrupt"]["ok"])
             # Disk block discovery, SMART health, system-disk mount block, and safe eject
             bdevs = {b["device"]: b for b in out["dsk"]["block_devices"]}
             self.assertTrue(bdevs["/dev/mmcblk0p5"]["is_system_disk"])

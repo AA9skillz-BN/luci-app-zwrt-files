@@ -145,6 +145,18 @@ function runCmd(cmd) {
 	return out;
 }
 
+function runCmdWithRc(cmd) {
+	let fd = popen(cmd + '; printf "\\n__RC__:%d\\n" "$?"', 'r');
+	if (!fd) return { rc: 1, out: '' };
+	let raw = fd.read('all') || '';
+	fd.close();
+	let pos = rindex(raw, '\n__RC__:');
+	if (pos < 0) return { rc: 1, out: raw };
+	let rc_s = trim(substr(raw, pos + 8));
+	let rc = match(rc_s, /^[0-9]+$/) ? int(rc_s) : 1;
+	return { rc, out: substr(raw, 0, pos) };
+}
+
 function devKey(st) {
 	if (!st || st.dev == null) return null;
 	if (type(st.dev) == 'object')
@@ -221,8 +233,10 @@ function hasSymlinkAlongDest(dstHost, relEntry) {
 
 function inspectTarArchive(archiveHost, isGz, dstHost) {
 	let flag = isGz ? '-tvzf' : '-tvf';
-	let out = runCmd('tar ' + flag + ' ' + shQuote(archiveHost) + ' 2>/dev/null');
-	let lines = split(out, '\n');
+	let res = runCmdWithRc('tar ' + flag + ' ' + shQuote(archiveHost) + ' 2>/dev/null');
+	if (res.rc != 0)
+		return { ok: false, error: 'invalid_archive' };
+	let lines = split(res.out, '\n');
 	let entries = 0;
 	let totalBytes = 0;
 	let maxBytes = maxExtractBytes();
@@ -238,10 +252,10 @@ function inspectTarArchive(archiveHost, isGz, dstHost) {
 		if (entries > 2000)
 			return { ok: false, error: 'archive_too_many_entries' };
 
-		// Parse size & path from standard tar -tv output (GNU / BSD / BusyBox)
+		// Pure POSIX ERE for GNU/BusyBox ISO date & BSD month-day tar -tv output (zero PCRE lazy quantifiers)
 		let m = match(line, /^[a-zA-Z-]{10}\s+\S+\s+([0-9]+)\s+[0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9:]+\s+(.+)$/);
 		if (!m)
-			m = match(line, /^[a-zA-Z-]{10}\s+[0-9]+\s+\S+\s+\S+\s+([0-9]+)\s+[A-Za-z0-9:\s]+?\s+(.+)$/);
+			m = match(line, /^[a-zA-Z-]{10}\s+[0-9]+\s+\S+\s+\S+\s+([0-9]+)\s+[A-Za-z]{3}\s+[0-9]{1,2}\s+[0-9:]{4,5}\s+(.+)$/);
 		let sz = 0;
 		let path = '';
 		if (m) {
@@ -276,8 +290,10 @@ function inspectTarArchive(archiveHost, isGz, dstHost) {
 }
 
 function inspectZipArchive(archiveHost, dstHost) {
-	let out = runCmd('unzip -l ' + shQuote(archiveHost) + ' 2>/dev/null');
-	let lines = split(out, '\n');
+	let res = runCmdWithRc('unzip -l ' + shQuote(archiveHost) + ' 2>/dev/null');
+	if (res.rc != 0)
+		return { ok: false, error: 'invalid_archive' };
+	let lines = split(res.out, '\n');
 	let entries = 0;
 	let totalBytes = 0;
 	let maxBytes = maxExtractBytes();
@@ -292,7 +308,8 @@ function inspectZipArchive(archiveHost, dstHost) {
 		}
 		if (!inBody) continue;
 		let m = match(line, /^([0-9]+)\s+[0-9-]+\s+[0-9:]+\s+(.+)$/);
-		if (!m) continue;
+		if (!m)
+			return { ok: false, error: 'unsafe_archive_entry' };
 		entries++;
 		if (entries > 2000)
 			return { ok: false, error: 'archive_too_many_entries' };
@@ -311,9 +328,9 @@ function inspectZipArchive(archiveHost, dstHost) {
 		return { ok: false, error: 'empty_or_invalid_archive' };
 
 	// If Info-ZIP zipinfo (-Z -s) is present, also reject Unix symlink entries (mode starting with 'l')
-	let zinfo = runCmd('unzip -Z -s ' + shQuote(archiveHost) + ' 2>/dev/null');
-	if (length(trim(zinfo)) > 0) {
-		for (let ln in split(zinfo, '\n')) {
+	let zinfo = runCmdWithRc('unzip -Z -s ' + shQuote(archiveHost) + ' 2>/dev/null');
+	if (zinfo.rc == 0 && length(trim(zinfo.out)) > 0) {
+		for (let ln in split(zinfo.out, '\n')) {
 			if (substr(trim(ln), 0, 1) == 'l')
 				return { ok: false, error: 'unsafe_archive_entry' };
 		}
@@ -401,9 +418,10 @@ function readBlockDevices(mounts) {
 	let raw = SYSROOT
 		? (readfile(sp('/tmp/mock-block-info')) || '')
 		: runCmd('block info 2>/dev/null');
-	let out = [];
+	let parsedRows = [];
 	let smartCache = {};
 
+	// Pass 1: parse all block info rows & cross-populate systemDisks (handles OpenWrt /dev/loop0 /overlay setups!)
 	for (let line in split(raw, '\n')) {
 		let s = trim(line);
 		if (!length(s)) continue;
@@ -415,32 +433,46 @@ function readBlockDevices(mounts) {
 		let mountM = match(s, /MOUNT="([^"]*)"/);
 		let typeM = match(s, /TYPE="([^"]*)"/);
 		let mp = (mountM ? mountM[1] : '') || mounts.byDev[dev] || '';
-		let fstype = typeM ? lc(typeM[1]) : '';
 		let pd = parentDiskName(dev);
-		let isSys = !!(pd && mounts.systemDisks[pd]) || !!SYSTEM_MOUNTS[mp];
-		let removable = false;
-		if (pd) {
-			let remTxt = readfile(sp('/sys/block/' + pd + '/removable'));
-			if (remTxt && trim(remTxt) == '1')
-				removable = true;
-			else if (substr(pd, 0, 2) == 'sd' && !isSys)
-				removable = true;
-		}
-		if (pd && !(pd in smartCache))
-			smartCache[pd] = readSmartInfo(pd);
-
-		push(out, {
-			device: dev,
-			parent_disk: pd || '',
+		if (pd && SYSTEM_MOUNTS[mp])
+			mounts.systemDisks[pd] = true;
+		push(parsedRows, {
+			dev,
+			pd,
 			uuid: uuidM ? uuidM[1] : '',
 			label: labelM ? labelM[1] : '',
-			fstype,
-			mount: mp,
-			mounted: length(mp) > 0,
+			fstype: typeM ? lc(typeM[1]) : '',
+			mp
+		});
+	}
+
+	// Pass 2: classify each partition with complete systemDisks map
+	let out = [];
+	for (let r in parsedRows) {
+		let isSys = !!(r.pd && mounts.systemDisks[r.pd]) || !!SYSTEM_MOUNTS[r.mp];
+		let removable = false;
+		if (r.pd) {
+			let remTxt = readfile(sp('/sys/block/' + r.pd + '/removable'));
+			if (remTxt && trim(remTxt) == '1')
+				removable = true;
+			else if (substr(r.pd, 0, 2) == 'sd' && !isSys)
+				removable = true;
+		}
+		if (r.pd && !(r.pd in smartCache))
+			smartCache[r.pd] = readSmartInfo(r.pd);
+
+		push(out, {
+			device: r.dev,
+			parent_disk: r.pd || '',
+			uuid: r.uuid,
+			label: r.label,
+			fstype: r.fstype,
+			mount: r.mp,
+			mounted: length(r.mp) > 0,
 			is_system_disk: isSys,
 			removable,
-			mountable: (!length(mp) && !isSys && !!SAFE_FS_TYPES[fstype]),
-			smart: pd ? smartCache[pd] : null
+			mountable: (!length(r.mp) && !isSys && !!SAFE_FS_TYPES[r.fstype]),
+			smart: r.pd ? smartCache[r.pd] : null
 		});
 	}
 	return out;
@@ -483,13 +515,14 @@ const methods = {
 				let full = res.host + '/' + name;
 				let lst = lstat(full);
 				if (!lst) continue;
-				let est = stat(full) || lst;
+				// Never stat() symlinks so target metadata outside the sandbox is never leaked
+				let est = (lst.type == 'link') ? lst : (stat(full) || lst);
 				push(entries, {
 					name,
 					path: (res.logical == '/' ? '' : res.logical) + '/' + name,
 					type: lst.type == 'link' ? 'link' : est.type,
 					is_link: (lst.type == 'link'),
-					mode: formatMode(lst.type == 'link' ? lst : est),
+					mode: formatMode(est),
 					size: est.size || 0,
 					mtime: est.mtime || 0
 				});
@@ -985,13 +1018,13 @@ const methods = {
 			if (!match(dev, /^\/dev\/(sd[a-z][0-9]+|nvme[0-9]+n[0-9]+p[0-9]+|mmcblk[0-9]+p[0-9]+)$/))
 				return { ok: false, error: 'invalid_device' };
 			let mounts = parseProcMounts();
+			let bdevs = readBlockDevices(mounts);
 			if (mounts.byDev[dev])
 				return { ok: false, error: 'already_mounted' };
 			let pd = parentDiskName(dev);
 			if (!pd || mounts.systemDisks[pd])
 				return { ok: false, error: 'system_disk_denied' };
 
-			let bdevs = readBlockDevices(mounts);
 			let found = null;
 			for (let b in bdevs) {
 				if (b.device == dev) { found = b; break; }

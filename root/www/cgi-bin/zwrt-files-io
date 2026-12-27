@@ -15,7 +15,7 @@ reply_json() {
 }
 
 json_escape() {
-	printf '%s' "$1" | awk '
+	printf '%s' "$1" | LC_ALL=C awk '
 	BEGIN {
 		for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
 	}
@@ -24,7 +24,7 @@ json_escape() {
 		n = length($0)
 		for (i = 1; i <= n; i++) {
 			c = substr($0, i, 1)
-			o = ord[c]
+			o = (c in ord) ? ord[c] : 128
 			if (c == "\\") printf "\\\\"
 			else if (c == "\"") printf "\\\""
 			else if (o == 13) printf "\\r"
@@ -55,7 +55,7 @@ raw_param_is_safe() {
 
 # Pure awk literal percent-decoder (no shell/printf backslash interpretation); appends sentinel x to preserve trailing chars
 urldecode_with_sentinel() {
-	printf '%s' "$1" | awk '
+	printf '%s' "$1" | LC_ALL=C awk '
 	BEGIN {
 		for (i = 0; i < 16; i++) {
 			h = sprintf("%x", i); hexv[h] = i; hexv[toupper(h)] = i
@@ -159,6 +159,10 @@ EOF_R
 }
 
 avail_kb_for_dir() {
+	if [ -n "${ZWRT_FILES_MOCK_AVAIL_KB:-}" ]; then
+		printf '%s' "$ZWRT_FILES_MOCK_AVAIL_KB"
+		return 0
+	fi
 	df -kP "$1" 2>/dev/null | awk 'NR==2 {print $4; exit}'
 }
 
@@ -238,8 +242,20 @@ elif [ "$METHOD" = "POST" ]; then
 			;;
 	esac
 
-	if [ "$HAS_CL" = "0" ] && [ "$AVAIL_KB" -gt 0 ] && [ "$RESERVE_KB" -ge "$AVAIL_KB" ]; then
+	if [ "$AVAIL_KB" -gt 0 ] && [ "$RESERVE_KB" -ge "$AVAIL_KB" ]; then
 		reply_json "507 Insufficient Storage" '{"ok":false,"error":"insufficient_space"}'
+	fi
+
+	# Cap streaming bytes by min(MAX_BYTES, available_free_above_reserve) so headerless uploads cannot exhaust tmpfs
+	EFF_MAX_BYTES="$MAX_BYTES"
+	LIMITED_BY_SPACE=0
+	if [ "$AVAIL_KB" -gt "$RESERVE_KB" ]; then
+		FREE_KB=$(( AVAIL_KB - RESERVE_KB ))
+		MAX_KB=$(( MAX_MB * 1024 ))
+		if [ "$FREE_KB" -lt "$MAX_KB" ]; then
+			EFF_MAX_BYTES=$(( FREE_KB * 1024 ))
+			LIMITED_BY_SPACE=1
+		fi
 	fi
 
 	TMP_FILE="${REAL_DIR}/.${FILE_NAME}.zwrt-upload.$$"
@@ -249,7 +265,7 @@ elif [ "$METHOD" = "POST" ]; then
 	fi
 
 	if [ "$HEAD_C_OK" = "1" ]; then
-		LIMIT_PLUS_1=$(( MAX_BYTES + 1 ))
+		LIMIT_PLUS_1=$(( EFF_MAX_BYTES + 1 ))
 		if ! head -c "$LIMIT_PLUS_1" > "$TMP_FILE"; then
 			rm -f "$TMP_FILE"
 			reply_json "500 Internal Server Error" '{"ok":false,"error":"write_failed"}'
@@ -264,8 +280,11 @@ elif [ "$METHOD" = "POST" ]; then
 	fi
 
 	BYTES=$(wc -c < "$TMP_FILE" | tr -d ' ')
-	if [ "$BYTES" -gt "$MAX_BYTES" ]; then
+	if [ "$BYTES" -gt "$EFF_MAX_BYTES" ]; then
 		rm -f "$TMP_FILE"
+		if [ "$LIMITED_BY_SPACE" = "1" ]; then
+			reply_json "507 Insufficient Storage" '{"ok":false,"error":"insufficient_space"}'
+		fi
 		reply_json "413 Payload Too Large" '{"ok":false,"error":"upload_too_large"}'
 	fi
 

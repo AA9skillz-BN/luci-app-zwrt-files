@@ -516,6 +516,10 @@ return view.extend({
 										'click': function() {
 											var nm = (fInp.value || '').trim();
 											if (!nm) return;
+											if (curEntries.some(function(e) { return e.name === nm; })) {
+												if (window.zwToast) window.zwToast('已存在同名文件：' + nm + '，请换一个文件名或直接编辑原文件', 'warn');
+												return;
+											}
 											var fp = (curPath === '/' ? '' : curPath) + '/' + nm;
 											callWriteText(fp, '').then(function(r) {
 												ui.hideModal();
@@ -614,10 +618,15 @@ return view.extend({
 										'click': function() {
 											var dst = (dInp.value || '').trim();
 											if (!dst) return;
-											Promise.all(selKeys.map(function(p) { return callMove(p, dst, ''); })).then(function() {
+											Promise.all(selKeys.map(function(p) { return callMove(p, dst, '').catch(function() { return { ok: false, error: 'rpc_error' }; }); })).then(function(results) {
 												ui.hideModal();
 												tmCache = null;
-												if (window.zwToast) window.zwToast('批量移动完成', 'ok');
+												var okCnt = results.filter(function(r) { return r && r.ok; }).length;
+												var failCnt = results.length - okCnt;
+												if (window.zwToast) {
+													if (failCnt > 0) window.zwToast('批量移动完成：成功 ' + okCnt + ' 项，' + failCnt + ' 项失败', okCnt > 0 ? 'warn' : 'error');
+													else window.zwToast('批量移动完成 (' + okCnt + ' 项)', 'ok');
+												}
 												loadDir(curPath);
 											});
 										}
@@ -639,10 +648,15 @@ return view.extend({
 										'type': 'button',
 										'class': 'btn cbi-button-negative',
 										'click': function() {
-											Promise.all(selKeys.map(function(p) { return callRemove(p, true); })).then(function() {
+											Promise.all(selKeys.map(function(p) { return callRemove(p, true).catch(function() { return { ok: false, error: 'rpc_error' }; }); })).then(function(results) {
 												ui.hideModal();
 												tmCache = null;
-												if (window.zwToast) window.zwToast('批量删除完成', 'ok');
+												var okCnt = results.filter(function(r) { return r && r.ok; }).length;
+												var failCnt = results.length - okCnt;
+												if (window.zwToast) {
+													if (failCnt > 0) window.zwToast('批量删除完成：成功 ' + okCnt + ' 项，' + failCnt + ' 项失败', okCnt > 0 ? 'warn' : 'error');
+													else window.zwToast('批量删除完成 (' + okCnt + ' 项)', 'ok');
+												}
 												loadDir(curPath);
 											});
 										}
